@@ -1,14 +1,38 @@
 # Python environment and bytecode
 .venv/
 venv/
+.virtualenv/
 __pycache__/
 *.py[cod]
+.pytest_cache/
+.ruff_cache/
+.coverage*
 
 # Local secrets and download data
 .env
 .env.*
 !.env.example
+*.pem
+*.key
+*.p12
+*.pfx
 *.torrent
 *.fastresume
+*.part
+*.parts
 .torrent_state/
 Downloads/
+/downloads/
+
+# Build output, test reports, and local temporary files
+node_modules/
+dist/
+.cache/
+test-results/
+playwright-report/
+.ftorrent-local/
+.vercel/
+*.log
+*.tmp
+*.temp
+*.swp
