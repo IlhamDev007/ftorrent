@@ -1,7 +1,7 @@
 <div align="center">
   <img src="assets/luffy.jpg" width="100" alt="Monkey D. Luffy wearing his straw hat">
   <h1>Ftorrent</h1>
-  <p>A Windows terminal torrent downloader powered by Python and libtorrent.</p>
+  <p>A Windows terminal, Bot and web torrent downloader powered by Python and libtorrent.</p>
   <p>
     <img src="https://img.shields.io/badge/Platform-Windows-0078D4?style=for-the-badge" alt="Platform: Windows">
     <img src="https://img.shields.io/badge/Language-Python-FFD43B?style=for-the-badge&amp;logo=python&amp;logoColor=1C1C1C" alt="Language: Python">
