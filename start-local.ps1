@@ -30,11 +30,11 @@ function Test-Ftorrent {
         $page = Invoke-WebRequest -UseBasicParsing -Uri "$webUrl/" -TimeoutSec 2
         if ($page.Content -notlike '*<title>Ftorrent | Download Manager</title>*') { return $false }
 
-        $api = Invoke-RestMethod -Uri "$apiUrl/openapi.json" -TimeoutSec 2
-        if ($api.info.title -ne 'Ftorrent') { return $false }
+        $api = Invoke-RestMethod -Uri "$apiUrl/api/health" -TimeoutSec 2
+        if ($api.mode -ne 'hosted') { return $false }
 
-        $proxied = Invoke-RestMethod -Uri "$webUrl/api/config" -TimeoutSec 2
-        return [bool]$proxied.destination
+        $proxied = Invoke-RestMethod -Uri "$webUrl/api/health" -TimeoutSec 2
+        return $proxied.status -eq 'ok'
     }
     catch {
         return $false
@@ -80,10 +80,12 @@ $backend = $null
 $web = $null
 $ready = $false
 $oldBackendUrl = $env:FTORRENT_BACKEND_URL
+$oldOrigins = $env:FTORRENT_ORIGINS
 $env:FTORRENT_BACKEND_URL = $apiUrl
+$env:FTORRENT_ORIGINS = "$webUrl,http://127.0.0.1:4173"
 
 try {
-    $backend = Start-Process -FilePath $Python -ArgumentList @('-m', 'uvicorn', 'web_api:app', '--host', '127.0.0.1', '--port', $ApiPort) `
+    $backend = Start-Process -FilePath $Python -ArgumentList @('-m', 'uvicorn', 'cloud_api:app', '--host', '127.0.0.1', '--port', $ApiPort, '--no-access-log') `
         -WorkingDirectory $PSScriptRoot -WindowStyle Hidden -PassThru `
         -RedirectStandardOutput (Join-Path $log.FullName 'api.log') -RedirectStandardError $apiErrorLog
     $web = Start-Process -FilePath $node -ArgumentList @('node_modules/vite/bin/vite.js', '--host', '127.0.0.1', '--port', $WebPort, '--strictPort') `
@@ -109,18 +111,9 @@ try {
     }
 }
 finally {
-    # Ask the backend to save resume data before stopping the local processes.
-    if ($ready -and $backend -and -not $backend.HasExited) {
-        try {
-            Invoke-RestMethod -Method Post -Uri "$apiUrl/api/checkpoints" `
-                -Headers @{ 'X-Ftorrent-Client' = 'web' } -TimeoutSec 7 | Out-Null
-        }
-        catch {
-            Write-Warning 'The backend did not confirm that checkpoints were saved.'
-        }
-    }
     foreach ($process in @($web, $backend)) {
         if ($process -and -not $process.HasExited) { Stop-Process -Id $process.Id }
     }
     $env:FTORRENT_BACKEND_URL = $oldBackendUrl
+    $env:FTORRENT_ORIGINS = $oldOrigins
 }

@@ -1,60 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
-import { ArrowDownToLine, ArrowUp, ChevronRight, Folder, FolderOpen, HardDrive, Info, LoaderCircle } from 'lucide-react'
+import { ArrowDownToLine, Folder, Info, LoaderCircle } from 'lucide-react'
 import { api } from './api'
-import type { FolderListing, TorrentFile, Transfer } from './api'
+import type { TorrentFile, Transfer } from './api'
 import { ErrorMessage, FileIcon, Modal, errorText, formatBytes } from './ui'
-
-export function FolderDialog({ initial, onClose, onChoose }: {
-  initial: string; onClose: () => void; onChoose: (path: string) => void
-}) {
-  const [path, setPath] = useState(initial)
-  const [listing, setListing] = useState<FolderListing>()
-  const [error, setError] = useState('')
-  useEffect(() => {
-    const controller = new AbortController()
-    api.folders(path, controller.signal).then(setListing).catch((failure) => {
-      if (!controller.signal.aborted) setError(errorText(failure))
-    })
-    return () => controller.abort()
-  }, [path])
-
-  function navigate(next: string) {
-    if (next === path) return
-    setError('')
-    setListing(undefined)
-    setPath(next)
-  }
-
-  return <Modal title="Choose a destination" onClose={onClose}>
-    <div className="modal-body">
-      <p className="muted">Browse folders on this computer.</p>
-      {error && <ErrorMessage message={error} />}
-      {!listing && !error && <p className="inline-status"><LoaderCircle className="spin" size={16} />Loading folders</p>}
-      {listing && <>
-        <div className="drive-list">
-          {listing.drives.map((drive) => <button className="button secondary compact" key={drive}
-            onClick={() => navigate(drive)}><HardDrive size={15} />{drive}</button>)}
-        </div>
-        <div className="folder-location">
-          <button className="icon-button" disabled={!listing.parent} aria-label="Go to parent folder"
-            onClick={() => listing.parent && navigate(listing.parent)}><ArrowUp size={17} /></button>
-          <span title={listing.path}>{listing.path}</span>
-        </div>
-        <div className="folder-list">
-          {listing.folders.map((folder) => <button key={folder.path} onClick={() => navigate(folder.path)}>
-            <Folder size={17} /><span>{folder.name}</span><ChevronRight size={15} />
-          </button>)}
-          {!listing.folders.length && <p className="muted folder-empty">No subfolders</p>}
-        </div>
-      </>}
-    </div>
-    <div className="modal-footer">
-      <button className="button secondary" onClick={onClose}>Back</button>
-      <button className="button primary" disabled={!listing}
-        onClick={() => listing && onChoose(listing.path)}><FolderOpen size={17} />Use this folder</button>
-    </div>
-  </Modal>
-}
 
 interface FileTree {
   folders: Map<string, FileTree>

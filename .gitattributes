@@ -1,0 +1,4 @@
+Dockerfile text eol=lf
+deploy/*.sh text eol=lf
+deploy/*.service text eol=lf
+deploy/*.env.example text eol=lf

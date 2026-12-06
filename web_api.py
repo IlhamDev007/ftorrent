@@ -14,20 +14,10 @@ from pydantic import BaseModel, StrictInt
 from starlette.websockets import WebSocketDisconnect
 
 from torrent_downloader import ROOT, lt
-from torrent_engine import TorrentEngine, TransferError, destination_path
+from torrent_engine import TorrentEngine, TransferError, destination_path, parse_torrent
 from torrent_url import MAX_TORRENT_BYTES, fetch_metadata
 
 LOCAL_HOSTS = {'127.0.0.1', 'localhost', '::1'}
-
-
-def parse_torrent(data, error):
-    try:
-        params = lt.load_torrent_buffer(data)
-    except (RuntimeError, ValueError) as exc:
-        raise TransferError(error) from exc
-    if params.ti is None:
-        raise TransferError(error)
-    return params
 
 
 def require_client(x_ftorrent_client: str | None = Header(default=None)):

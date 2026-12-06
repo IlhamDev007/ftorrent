@@ -1,0 +1,8 @@
+**
+!Dockerfile
+!requirements.txt
+!cloud_api.py
+!cloud_engine.py
+!torrent_engine.py
+!torrent_url.py
+!torrent_downloader.py

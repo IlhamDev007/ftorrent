@@ -34,12 +34,7 @@ test('phone layouts keep the source tabs and dialogs usable', async ({ browser }
         expect(box.x + box.width).toBeLessThanOrEqual(viewport.width)
         if (viewport.width <= 430) expect(box.height).toBeGreaterThanOrEqual(44)
       }
-      await page.getByRole('button', { name: 'Browse', exact: true }).tap()
-      const folder = page.getByRole('dialog', { name: 'Choose a destination' })
-      const choose = folder.getByRole('button', { name: 'Use this folder' })
-      await expect(choose).toBeEnabled()
-      await expect(choose).toBeInViewport({ ratio: 1 })
-      await folder.getByRole('button', { name: 'Close dialog' }).tap()
+      await expect(page.getByRole('textbox', { name: 'Save to' })).toHaveCount(0)
     }
 
     await page.setViewportSize({ width: 320, height: 568 })

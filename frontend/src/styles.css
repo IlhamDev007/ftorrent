@@ -197,7 +197,6 @@ svg { flex-shrink: 0; }
 .upload-button span { overflow-wrap: anywhere; }
 .upload-button b { color: #90ceff; font-weight: 650; }
 .clear-file { margin-right: 6px; }
-.destination-label { margin-top: 16px; }
 .start-button { width: 100%; margin-top: 16px; min-height: 47px; }
 .error-message { display: flex; gap: 9px; align-items: flex-start; color: #ffc3c7; border: 1px solid #72434f; border-radius: 9px; background: #331d2a; padding: 10px 12px; margin-top: 12px; font-size: 13px; overflow-wrap: anywhere; }
 .error-message svg { margin-top: 1px; }
@@ -239,6 +238,9 @@ svg { flex-shrink: 0; }
 .download-details ul { color: var(--muted); padding-block: 4px; overflow-wrap: anywhere; }
 .download-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
 .download-actions:not(:empty) { margin-top: 10px; }
+.completed-files { display: grid; gap: 7px; margin-top: 12px; }
+.completed-files li { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding-top: 7px; border-top: 1px solid var(--line); }
+.completed-files span { min-width: 0; font-size: 13px; overflow-wrap: anywhere; }
 
 .modal {
   position: fixed;
@@ -318,7 +320,6 @@ svg { flex-shrink: 0; }
   .orbit-point { left: calc(50% - 41px); }
   .download-form { padding: 15px; }
   .form-title { margin-bottom: 13px; }
-  .destination-label { margin-top: 9px; }
   .source-tabs { margin-bottom: 12px; }
   .source-tabs button { font-size: 12px; }
   .source-tabs button svg { display: none; }

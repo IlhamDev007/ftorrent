@@ -20,6 +20,16 @@ class TransferError(Exception):
         self.status = status
 
 
+def parse_torrent(data, error):
+    try:
+        params = lt.load_torrent_buffer(data)
+    except (RuntimeError, ValueError) as exc:
+        raise TransferError(error) from exc
+    if params.ti is None:
+        raise TransferError(error)
+    return params
+
+
 def destination_path(value):
     path = Path(value).expanduser() if value else ROOT
     if not path.is_absolute():
@@ -73,7 +83,7 @@ class Transfer:
 
 
 class TorrentEngine:
-    def __init__(self, settings=None):
+    def __init__(self, settings=None, *, checkpoints=True, metadata_limits=None):
         self.session = lt.session({
             'listen_interfaces': '0.0.0.0:6881,[::]:6881',
             # Peers may disconnect once a magnet's metadata has been fetched.
@@ -81,6 +91,8 @@ class TorrentEngine:
             **(settings or {}),
         })
         self.transfers: dict[str, Transfer] = {}
+        self.checkpoints = checkpoints
+        self.metadata_limits = metadata_limits
 
     def snapshot(self):
         return [job.snapshot() for job in reversed(self.transfers.values())]
@@ -103,7 +115,7 @@ class TorrentEngine:
                for job in self.transfers.values()):
             raise TransferError('This torrent is already in the session.', 409)
         checkpoint = self.checkpoint_path(destination, hash_for(params))
-        if checkpoint.is_file() and checkpoint.resolve().is_relative_to(destination):
+        if self.checkpoints and checkpoint.is_file() and checkpoint.resolve().is_relative_to(destination):
             try:
                 saved = lt.read_resume_data(checkpoint.read_bytes())
                 if info_hashes(saved) & hashes and not saved.renamed_files:
@@ -133,6 +145,10 @@ class TorrentEngine:
         return job.snapshot()
 
     def load_metadata(self, job, info):
+        if self.metadata_limits:
+            max_bytes, max_files = self.metadata_limits
+            if info.total_size() > max_bytes or info.num_files() > max_files:
+                raise TransferError('This torrent exceeds the hosted size or file-count limit.', 413)
         files = {}
         targets = set()
         layout = info.layout()
@@ -221,6 +237,8 @@ class TorrentEngine:
         del self.transfers[job.id]
 
     def checkpoint(self, job, *, latest=False):
+        if not self.checkpoints:
+            return
         if job.checkpoint_pending:
             job.checkpoint_again |= latest
             return

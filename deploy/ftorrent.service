@@ -1,0 +1,25 @@
+[Unit]
+Description=Ftorrent hosted download backend
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStartPre=/bin/sh /opt/ftorrent/deploy/ftorrent-egress.sh
+ExecStart=/usr/bin/docker run --rm --name ftorrent-api \
+    --network ftorrent-hosted --dns 1.1.1.1 --dns 9.9.9.9 \
+    --env-file /opt/ftorrent/deploy/oci.env \
+    --publish 127.0.0.1:8080:8080 \
+    --read-only --tmpfs /tmp:rw,noexec,nosuid,nodev,mode=1777,size=2g \
+    --cap-drop ALL --security-opt no-new-privileges \
+    --memory 4g --memory-swap 4g --cpus 1.0 --pids-limit 192 \
+    --log-driver local --log-opt max-size=5m --log-opt max-file=2 \
+    ftorrent-api:current
+ExecStop=-/usr/bin/docker stop --time 20 ftorrent-api
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target
