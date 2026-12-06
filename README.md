@@ -6,6 +6,8 @@ Ftorrent is a browser-based torrent download manager. A hosted Python service us
 
 ### Backend
 
+For a no-purchase deployment, use the [Oracle Cloud Always Free guide](deploy/oci-free.md) and its smaller resource profile.
+
 Build the included Linux container from the repository root.
 
 ```sh
