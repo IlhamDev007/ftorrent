@@ -2,12 +2,12 @@ import { useEffect, useRef, useState } from 'react'
 import type { FormEvent, KeyboardEvent, PointerEvent } from 'react'
 import { MotionConfig, motion, useMotionValue, useReducedMotion, useSpring } from 'motion/react'
 import {
-  Activity, ArrowDownToLine, CheckCircle2, Clipboard, CloudUpload, FileUp, FolderOpen, Globe2, Link2, LoaderCircle, X,
+  Activity, ArrowDownToLine, CheckCircle2, Clipboard, CloudUpload, FileUp, Globe2, Link2, LoaderCircle, X,
 } from 'lucide-react'
 import { api } from './api'
 import type { Transfer } from './api'
 import { DownloadCard } from './DownloadCard'
-import { FolderDialog, SelectionDialog } from './TorrentDialogs'
+import { SelectionDialog } from './TorrentDialogs'
 import { ErrorMessage, errorText } from './ui'
 
 const sourceTabs = [
@@ -48,9 +48,6 @@ export default function App() {
   const [magnet, setMagnet] = useState('')
   const [torrentUrl, setTorrentUrl] = useState('')
   const [file, setFile] = useState<File | null>(null)
-  const [destination, setDestination] = useState('')
-  const [defaultDestination, setDefaultDestination] = useState('')
-  const [browse, setBrowse] = useState(false)
   const [dragging, setDragging] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState('')
@@ -70,25 +67,34 @@ export default function App() {
     let socket: WebSocket | undefined
     let retry: number
     let delay = 500
-    function connect() {
-      const client = socket = api.connect()
-      client.onopen = () => {
-        if (disposed) return
-        setConnection('online')
-        delay = 500
-        api.config().then((config) => {
-          if (!disposed) setDefaultDestination(config.destination)
-        }).catch(() => { /* The destination can still be entered manually. */ })
-      }
-      client.onmessage = (event) => {
-        if (!disposed) setTransfers(JSON.parse(event.data) as Transfer[])
-      }
-      client.onerror = () => client.close()
-      client.onclose = () => {
-        if (disposed) return
-        setConnection('offline')
-        retry = window.setTimeout(connect, delay)
-        delay = Math.min(delay * 2, 5000)
+    function reconnect() {
+      if (disposed) return
+      setConnection('offline')
+      retry = window.setTimeout(connect, delay)
+      delay = Math.min(delay * 2, 5000)
+    }
+    async function connect() {
+      try {
+        const { socket: client, token } = await api.connect()
+        if (disposed) {
+          client.close()
+          return
+        }
+        socket = client
+        client.onopen = () => client.send(token)
+        client.onmessage = (event) => {
+          if (disposed) return
+          setTransfers(JSON.parse(event.data) as Transfer[])
+          setConnection('online')
+          delay = 500
+        }
+        client.onerror = () => client.close()
+        client.onclose = (event) => {
+          if (event.code === 4401) api.forgetSession(token)
+          reconnect()
+        }
+      } catch {
+        reconnect()
       }
     }
     retry = window.setTimeout(connect, 0)
@@ -154,13 +160,8 @@ export default function App() {
     if (submitting || connection !== 'online' || !hasSource) return
     setError('')
     setSubmitting(true)
-    const data = new FormData()
-    data.set('destination', destination.trim())
-    if (source === 'file' && file) data.set('torrent', file)
-    if (source === 'magnet') data.set('magnet', magnet.trim())
-    if (source === 'url') data.set('torrent_url', torrentUrl.trim())
     try {
-      const job = await api.add(data)
+      const job = await api.add(source, source === 'file' ? file! : linkValue.trim())
       setSelectionId(job.id)
       if (source === 'file') setFile(null)
       else setLinkValue('')
@@ -195,14 +196,14 @@ export default function App() {
     onAction={(action) => void runAction(job.id, () => api.action(job.id, action))}
     onSelect={() => setSelectionId(job.id)}
     onDismiss={() => void runAction(job.id, () => api.dismiss(job.id))}
-    onOpen={() => void runAction(job.id, () => api.openFolder(job.id))} />
+    onDownload={(index) => void runAction(job.id, () => api.download(job.id, index))} />
 
   return <MotionConfig reducedMotion="user">
     <header className="topbar">
       <nav className="site-width flex items-center justify-between" aria-label="Main navigation">
         <a href="#" className="wordmark" aria-label="Ftorrent home"><img src="/ftorrent.svg" alt="" />Ftorrent</a>
         <div className={`connection ${connection}`} role="status"><span />
-          {connection === 'online' ? 'Engine connected' : connection === 'connecting' ? 'Connecting' : 'Engine offline'}
+          {connection === 'online' ? 'Engine connected' : connection === 'connecting' ? 'Connecting' : 'Server unavailable'}
         </div>
       </nav>
     </header>
@@ -270,14 +271,6 @@ export default function App() {
             </>}
           </div>
 
-          <label className="field-label destination-label" htmlFor="destination">Save to</label>
-          <div className="field-shell">
-            <FolderOpen size={18} />
-            <input id="destination" value={destination} placeholder={defaultDestination || 'Default downloads folder'}
-              spellCheck={false} onChange={(event) => setDestination(event.target.value)} />
-            <button type="button" className="button paste-button compact" disabled={connection !== 'online'}
-              onClick={() => setBrowse(true)}>Browse</button>
-          </div>
           {error && <ErrorMessage message={error} />}
           <button type="submit" className="button primary start-button" aria-busy={submitting}
             disabled={submitting || connection !== 'online' || !hasSource}>
@@ -308,8 +301,6 @@ export default function App() {
       </section>
     </motion.main>
 
-    {browse && <FolderDialog initial={destination || defaultDestination} onClose={() => setBrowse(false)}
-      onChoose={(path) => { setDestination(path); setBrowse(false) }} />}
-    {selection && !browse && <SelectionDialog key={selection.id} job={selection} onClose={() => setSelectionId(undefined)} />}
+    {selection && <SelectionDialog key={selection.id} job={selection} onClose={() => setSelectionId(undefined)} />}
   </MotionConfig>
 }

@@ -1,7 +1,7 @@
 import { expect, test } from '@playwright/test'
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { access, mkdir, mkdtemp, readFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import type { Transfer } from '../src/api'
@@ -21,9 +21,8 @@ test('real uploads and magnets download selected files with live controls', asyn
   const testRoot = resolve('../.ftorrent-local')
   await mkdir(testRoot, { recursive: true })
   const fixturePath = await mkdtemp(join(testRoot, 'test-'))
-  const output = join(fixturePath, 'output')
-  await mkdir(output)
-  const python = process.env.FTORRENT_TEST_PYTHON || resolve('../venv/Scripts/python.exe')
+  const python = process.env.FTORRENT_TEST_PYTHON
+    || resolve(process.platform === 'win32' ? '../venv/Scripts/python.exe' : '../venv/bin/python')
   const seed = spawn(python, ['tests/seed_fixture.py', fixturePath], { stdio: 'pipe', windowsHide: true })
   const seedErrors: string[] = []
   seed.stderr.on('data', (chunk) => seedErrors.push(String(chunk)))
@@ -53,12 +52,7 @@ test('real uploads and magnets download selected files with live controls', asyn
     await expect.poll(async () => (await request.post('/api/transfers')).status()).toBe(403)
     await page.screenshot({ path: testInfo.outputPath('desktop.png'), fullPage: true })
 
-    await page.getByLabel('Save to', { exact: true }).fill(fixturePath)
-    await page.getByRole('button', { name: 'Browse', exact: true }).click()
-    const folders = page.getByRole('dialog', { name: 'Choose a destination' })
-    await folders.getByRole('button', { name: 'output', exact: true }).click()
-    await folders.getByRole('button', { name: 'Use this folder' }).click()
-    await expect(page.getByLabel('Save to', { exact: true })).toHaveValue(output)
+    await expect(page.getByLabel('Save to', { exact: true })).toHaveCount(0)
 
     await page.getByRole('tab', { name: 'Torrent File' }).click()
     const bytes = [...await readFile(fixtures.upload.torrent)]
@@ -73,14 +67,37 @@ test('real uploads and magnets download selected files with live controls', asyn
     await page.getByRole('button', { name: 'Start download' }).click()
     const selection = page.getByRole('dialog', { name: 'Select torrent files' })
     await expect(selection).toBeVisible()
+    const uploadJob = snapshots.flat().find((job) => job.name === fixtures.upload.name)!
+    const browserToken = await page.evaluate(() => sessionStorage.getItem('ftorrent-session'))
+    const visitorHeaders = { 'X-Ftorrent-Client': 'web', Authorization: `Bearer ${browserToken}` }
+    const secondSession = await request.post('/api/session', { headers: { 'X-Ftorrent-Client': 'web' } })
+    const otherHeaders = { 'X-Ftorrent-Client': 'web', Authorization: `Bearer ${(await secondSession.json()).token}` }
+    expect(await (await request.get('/api/transfers', { headers: otherHeaders })).json()).toEqual([])
+    expect((await request.post(`/api/transfers/${uploadJob.id}/actions/cancel`, { headers: otherHeaders })).status()).toBe(404)
     await selection.getByRole('checkbox', { name: /skip-original/ }).uncheck()
     await expect(selection.getByText('1 of 2 selected')).toBeVisible()
     await selection.getByRole('button', { name: 'Download selected' }).click()
     const uploadCard = completed.getByRole('article').filter({ hasText: fixtures.upload.name })
     await expect(uploadCard.getByRole('heading', { name: 'keep-original.txt' })).toBeVisible()
-    const kept = join(output, fixtures.upload.name, 'keep-original.txt')
+    const pendingFile = page.waitForEvent('download')
+    await uploadCard.getByRole('button', { name: 'Download file' }).click()
+    const file = await pendingFile
+    expect(file.suggestedFilename()).toBe('keep-original.txt')
+    const kept = join(fixturePath, file.suggestedFilename())
+    await file.saveAs(kept)
     expect(await digest(kept)).toBe(await digest(join(fixtures.upload.seed, 'keep-original.txt')))
-    await expect(access(join(output, fixtures.upload.name, 'skip-original.txt'))).rejects.toThrow()
+    const skipped = uploadJob.files.find((item) => item.path.endsWith('skip-original.txt'))!
+    const selected = uploadJob.files.find((item) => item.path.endsWith('keep-original.txt'))!
+    expect((await request.post(`/api/transfers/${uploadJob.id}/files/${skipped.index}/ticket`, { headers: visitorHeaders })).status()).toBe(404)
+    const ticketPath = `/api/transfers/${uploadJob.id}/files/${selected.index}/ticket`
+    expect((await request.post(ticketPath, { headers: otherHeaders })).status()).toBe(404)
+    const { ticket } = await (await request.post(ticketPath, { headers: visitorHeaders })).json()
+    const attachment = `/api/download/${uploadJob.id}/${selected.index}`
+    expect((await request.get(`${attachment}?ticket=invalid`)).status()).toBe(404)
+    const range = await request.get(`${attachment}?ticket=${ticket}`, { headers: { Range: 'bytes=0-63' } })
+    expect(range.status()).toBe(206)
+    expect(range.headers()['content-disposition']).toContain('attachment')
+    expect(await range.body()).toEqual((await readFile(kept)).subarray(0, 64))
 
     await page.getByRole('tab', { name: 'Magnet Link' }).click()
     await context.grantPermissions(['clipboard-read', 'clipboard-write'])
@@ -109,10 +126,6 @@ test('real uploads and magnets download selected files with live controls', asyn
     await expect(magnet.getByText('Cancelled', { exact: true })).toBeVisible()
     expect(snapshots.flat().some((job) => job.name === fixtures.magnet.name && job.status === 'paused')).toBe(true)
     expect(snapshots.flat().some((job) => job.name === fixtures.magnet.name && job.status === 'cancelled')).toBe(true)
-    await expect.poll(async () => {
-      const state = await request.post('/api/checkpoints', { headers: { 'X-Ftorrent-Client': 'web' } })
-      return state.status()
-    }).toBe(204)
     await magnet.getByRole('button', { name: 'Dismiss' }).click()
     await expect(magnet).toHaveCount(0)
 
@@ -122,7 +135,12 @@ test('real uploads and magnets download selected files with live controls', asyn
     await selection.getByRole('button', { name: 'Download selected' }).click()
     await expect(completed.getByRole('heading', { name: fixtures.magnet.name })).toBeVisible({ timeout: 40_000 })
     for (const filename of ['long-original.bin', 'extra-original.bin']) {
-      expect(await digest(join(output, fixtures.magnet.name, filename)))
+      const pending = page.waitForEvent('download')
+      await completed.getByRole('button', { name: new RegExp(`Download .*?${filename}`) }).click()
+      const received = await pending
+      expect(received.suggestedFilename()).toBe(filename)
+      await received.saveAs(join(fixturePath, filename))
+      expect(await digest(join(fixturePath, filename)))
         .toBe(await digest(join(fixtures.magnet.seed, filename)))
     }
 
@@ -130,11 +148,10 @@ test('real uploads and magnets download selected files with live controls', asyn
     try {
       await mobile.goto(page.url())
       await expect(mobile.getByRole('status')).toHaveText('Engine connected')
-      await expect(mobile.getByRole('heading', { name: fixtures.magnet.name })).toBeVisible()
+      await expect(mobile.getByRole('heading', { name: fixtures.magnet.name })).toHaveCount(0)
       expect(await mobile.evaluate(() => document.documentElement.scrollWidth)).toBe(375)
-      await mobile.getByRole('button', { name: 'Browse', exact: true }).click()
-      await expect(mobile.getByRole('dialog')).toBeVisible()
-      await mobile.getByRole('button', { name: 'Close dialog' }).click()
+      await mobile.getByRole('tab', { name: 'Torrent File' }).tap()
+      await expect(mobile.getByRole('button', { name: /browse files/i })).toBeVisible()
       await mobile.screenshot({ path: testInfo.outputPath('mobile.png'), fullPage: true })
     } finally {
       await mobile.close()
