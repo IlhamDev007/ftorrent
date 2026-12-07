@@ -6,10 +6,6 @@
 
 Ftorrent downloads torrents in the background on Android and saves selected files directly to your device.
 
-<p align="center">
-  <img src="docs/images/ftorrent-android.png" alt="Ftorrent 1.1.1 on Android" width="390">
-</p>
-
 ## Get started
 
 1. Visit the [official Ftorrent download website](https://ftorrent.vercel.app/).
