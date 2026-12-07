@@ -34,7 +34,20 @@ function Test-Ftorrent {
         if ($api.mode -ne 'hosted') { return $false }
 
         $proxied = Invoke-RestMethod -Uri "$webUrl/api/health" -TimeoutSec 2
-        return $proxied.status -eq 'ok'
+        return $proxied.status -eq 'ok' -and $proxied.mode -eq 'hosted'
+    }
+    catch {
+        return $false
+    }
+}
+
+function Test-LegacyFtorrent {
+    try {
+        $page = Invoke-WebRequest -UseBasicParsing -Uri "$webUrl/" -TimeoutSec 2
+        if ($page.Content -notlike '*<title>Ftorrent | Download Manager</title>*') { return $false }
+        $api = Invoke-RestMethod -Uri "$apiUrl/api/config" -TimeoutSec 2
+        $proxied = Invoke-RestMethod -Uri "$webUrl/api/config" -TimeoutSec 2
+        return [bool]$api.destination -and $api.destination -eq $proxied.destination
     }
     catch {
         return $false
@@ -55,6 +68,9 @@ if ($apiInUse -and $webInUse -and (Test-Ftorrent)) {
     Write-Host "Ftorrent is already running at $webUrl/"
     return
 }
+if ($apiInUse -and $webInUse -and (Test-LegacyFtorrent)) {
+    throw "An older Ftorrent instance is running at $webUrl/. Stop it in the window that launched it, then run this script again. You can also use unused -ApiPort and -WebPort values to run both versions."
+}
 if ($apiInUse -or $webInUse) {
     $occupied = @()
     if ($apiInUse) { $occupied += "API port $ApiPort" }
@@ -65,7 +81,7 @@ if ($apiInUse -or $webInUse) {
 $frontend = Join-Path $PSScriptRoot 'frontend'
 $vite = Join-Path $frontend 'node_modules\vite\bin\vite.js'
 if (-not (Test-Path -LiteralPath $Python -PathType Leaf) -or -not (Test-Path -LiteralPath $vite -PathType Leaf)) {
-    throw 'Set up the Python and frontend dependencies using README.md first.'
+    throw 'Set up the Python and frontend dependencies using docs/development.md first.'
 }
 $Python = (Resolve-Path -LiteralPath $Python).Path
 $node = (Get-Command node.exe).Source

@@ -1,0 +1,340 @@
+package com.ftorrent.android
+
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.job.JobInfo
+import android.app.job.JobParameters
+import android.app.job.JobScheduler
+import android.app.job.JobService
+import android.content.ComponentName
+import android.content.Context
+import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.StatFs
+import android.os.SystemClock
+import org.json.JSONObject
+import java.io.File
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URI
+import java.security.MessageDigest
+import java.util.concurrent.Executors
+
+private const val REPOSITORY = "IlhamDev007/ftorrent"
+private const val METADATA = "ftorrent-android-release.json"
+private const val MAX_APK = 300L * 1024 * 1024
+internal const val UPDATE_CHECK_INTERVAL = 6 * 60 * 60_000L
+private const val UPDATE_RETRY_INTERVAL = 30 * 60_000L
+private val HASH = Regex("[a-fA-F0-9]{64}")
+
+internal data class Release(
+    val code: Long, val version: String, val size: Long, val hash: String, val url: URI,
+) {
+    fun json() = JSONObject().put("version", version).put("size", size)
+}
+
+internal class AppUpdates(
+    private val context: Context,
+    private val connect: (URI) -> HttpURLConnection = { it.toURL().openConnection() as HttpURLConnection },
+) {
+    private val prefs = context.getSharedPreferences("app_updates", Context.MODE_PRIVATE)
+    private val worker = Executors.newSingleThreadExecutor()
+    private val installed = context.packageManager.getPackageInfo(context.packageName, signatureFlags())
+    private val directory = File(context.cacheDir, "updates")
+    private val apk = File(directory, "update.apk")
+    private var latest: Release? = null
+    private var phase = "idle"
+    private var message: String? = null
+    private var downloaded = 0L
+    private var checking = false
+    private var deferredCode = prefs.getLong("deferred_version", 0)
+    private var pending: Release? = null
+    private var generation = 0
+    private var running = false
+    @Volatile var snapshot = "{}"
+        private set
+
+    init {
+        directory.mkdirs()
+        directory.listFiles()?.forEach(File::delete)
+        publish()
+    }
+
+    @Synchronized private fun publish() {
+        snapshot = JSONObject().put("version", installed.versionName).put("phase", phase)
+            .put("message", message ?: JSONObject.NULL).put("received", downloaded)
+            .put("deferred", latest?.code == deferredCode).put("release", latest?.json() ?: JSONObject.NULL).toString()
+    }
+
+    @Synchronized fun later() {
+        deferredCode = latest?.code ?: return
+        prefs.edit().putLong("deferred_version", deferredCode).apply()
+        publish()
+    }
+
+    @Synchronized fun check() {
+        val now = System.currentTimeMillis()
+        if (checking || phase == "downloading" || (phase == "ready" && latest?.code != deferredCode)) return
+        if (prefs.getLong("next_check", 0) - now in 1..UPDATE_CHECK_INTERVAL) return
+        checking = true
+        prefs.edit().putLong("next_check", now + UPDATE_RETRY_INTERVAL).apply()
+        worker.execute {
+            val result = runCatching(::fetchRelease)
+            synchronized(this) {
+                checking = false
+                result.onSuccess { release ->
+                    val interval = if (release != null && release.code != deferredCode) UPDATE_RETRY_INTERVAL else UPDATE_CHECK_INTERVAL
+                    prefs.edit().putLong("next_check", System.currentTimeMillis() + interval).apply()
+                    if (latest != null && latest?.code == release?.code) return@onSuccess
+                    latest = release
+                    phase = if (release == null) "current" else "available"
+                    message = null
+                    downloaded = 0
+                }
+                publish()
+            }
+        }
+    }
+
+    @Synchronized fun download() {
+        check(!running && !checking && phase != "downloading") { "The update is temporarily unavailable. Try again shortly." }
+        val release = checkNotNull(latest) { "The update is no longer available." }
+        phase = "downloading"
+        message = null
+        downloaded = 0
+        pending = release
+        publish()
+        val scheduled = Build.VERSION.SDK_INT >= 34 && scheduleUpdate(context, release.size)
+        if (!scheduled) startPending({}, {})
+    }
+
+    @Synchronized fun startPending(progress: (Int) -> Unit, done: () -> Unit): Boolean {
+        val release = pending ?: return false
+        val ticket = ++generation
+        pending = null
+        running = true
+        worker.execute {
+            val part = File(directory, "update.part.apk")
+            val result = runCatching {
+                check(StatFs(directory.path).availableBytes >= release.size) { "Free storage space before updating." }
+                val digest = MessageDigest.getInstance("SHA-256")
+                val now = SystemClock.elapsedRealtime()
+                var lastUpdate = now
+                var count = 0L
+                read(release.url, release.size, now + 15 * 60_000L) { connection ->
+                    part.outputStream().use { sink ->
+                        connection.inputStream.use { source ->
+                            val buffer = ByteArray(128 * 1024)
+                            while (true) {
+                                synchronized(this) { check(ticket == generation) { "Download stopped." } }
+                                check(SystemClock.elapsedRealtime() - now < 15 * 60_000L) { "The APK download timed out." }
+                                val read = source.read(buffer)
+                                if (read < 0) break
+                                count += read
+                                check(count <= release.size) { "The APK is larger than its published size." }
+                                sink.write(buffer, 0, read)
+                                digest.update(buffer, 0, read)
+                                val time = SystemClock.elapsedRealtime()
+                                if (time - lastUpdate >= 500 || count == release.size) {
+                                    synchronized(this) {
+                                        if (ticket == generation) {
+                                            downloaded = count
+                                            publish()
+                                            progress((100 * count / release.size).toInt())
+                                        }
+                                    }
+                                    lastUpdate = time
+                                }
+                            }
+                        }
+                    }
+                }
+                check(count == release.size && digest.digest().hex().equals(release.hash, true)) {
+                    "The APK checksum did not match the release."
+                }
+                verify(part, release)
+                synchronized(this) {
+                    check(ticket == generation) { "Download stopped." }
+                    apk.delete()
+                    check(part.renameTo(apk)) { "Could not save the verified update." }
+                }
+            }
+            part.delete()
+            synchronized(this) {
+                running = false
+                if (ticket == generation) {
+                    phase = if (result.isSuccess) "ready" else "error"
+                    message = if (result.isFailure) "Could not download or verify the update. Try again." else null
+                    publish()
+                    done()
+                }
+            }
+        }
+        return true
+    }
+
+    @Synchronized fun stop() {
+        generation++
+        pending = null
+        phase = "error"
+        message = "Android stopped the update download. Try again when connected."
+        publish()
+    }
+
+    @Synchronized fun installerApk(): File? = apk.takeIf { phase == "ready" && it.isFile }
+
+    @Synchronized fun installFailed() {
+        message = "Android could not install the update. Try again."
+        publish()
+    }
+
+    private fun verify(file: File, release: Release) {
+        val candidate = context.packageManager.getPackageArchiveInfo(file.path, signatureFlags())
+            ?: error("Android could not verify the APK.")
+        check(candidate.packageName == context.packageName && versionCode(candidate) == release.code &&
+            candidate.versionName == release.version && candidate.applicationInfo?.minSdkVersion?.let {
+                it <= Build.VERSION.SDK_INT
+            } == true) { "The APK package, version or Android compatibility does not match the release." }
+        val expected = signers(installed)
+        check(expected.isNotEmpty() && signers(candidate) == expected) {
+            "The APK is signed with a different key from the installed Ftorrent app."
+        }
+    }
+
+    private fun fetchRelease(): Release? {
+        val api = URI("https://api.github.com/repos/$REPOSITORY/releases/latest")
+        val info = read(api, 2 * 1024 * 1024, SystemClock.elapsedRealtime() + 20_000, allowMissing = true) {
+            json(it, 2 * 1024 * 1024)
+        } ?: return null
+        if (info.getBoolean("draft") || info.getBoolean("prerelease")) return null
+        val tag = info.getString("tag_name")
+        if (!tag.matches(Regex("android-v[0-9]+\\.[0-9]+\\.[0-9]+"))) return null
+        val assets = info.getJSONArray("assets")
+        val byName = (0 until assets.length()).map(assets::getJSONObject).associateBy { it.getString("name") }
+        val metadata = byName[METADATA] ?: return null
+        val version = tag.removePrefix("android-v")
+        val metaUrl = assetUrl(metadata, tag, METADATA)
+        val values = read(metaUrl, 64 * 1024, SystemClock.elapsedRealtime() + 20_000) { json(it, 64 * 1024) }!!
+        check(values.getInt("schema") == 1 && values.getString("applicationId") == context.packageName &&
+            values.getString("versionName") == version) { "The Android release metadata is invalid." }
+        val code = values.getLong("versionCode")
+        val minSdk = values.getInt("minSdk")
+        val supported = values.getJSONArray("abis")
+        val abis = (0 until supported.length()).map(supported::getString)
+        if (code <= versionCode(installed) || minSdk > Build.VERSION.SDK_INT ||
+            Build.SUPPORTED_ABIS.none(abis::contains)) return null
+        val name = values.getString("apkFilename")
+        check(name == "Ftorrent-$version.apk") { "The release APK filename is invalid." }
+        val asset = byName[name] ?: error("The release is missing its APK.")
+        val size = asset.getLong("size")
+        val hash = values.getString("sha256")
+        check(size in 1..MAX_APK && hash.matches(HASH)) { "The release APK size or checksum is invalid." }
+        val githubDigest = asset.optString("digest")
+        if (githubDigest.isNotBlank() && githubDigest != "null") {
+            check(githubDigest.equals("sha256:$hash", true)) { "GitHub's APK digest differs from the release metadata." }
+        }
+        return Release(code, version, size, hash, assetUrl(asset, tag, name))
+    }
+
+    private fun assetUrl(asset: JSONObject, tag: String, name: String): URI {
+        val expected = URI("https://github.com/$REPOSITORY/releases/download/$tag/$name")
+        check(URI(asset.getString("browser_download_url")) == expected) { "The GitHub asset URL is unexpected." }
+        return expected
+    }
+
+    private fun json(connection: HttpURLConnection, max: Int): JSONObject = JSONObject(connection.inputStream.use {
+        val data = java.io.ByteArrayOutputStream()
+        val buffer = ByteArray(8 * 1024)
+        while (true) {
+            val count = it.read(buffer)
+            if (count < 0) break
+            check(data.size() + count <= max) { "GitHub response was too large." }
+            data.write(buffer, 0, count)
+        }
+        data.toString("UTF-8")
+    })
+
+    private fun <T> read(start: URI, max: Long, deadline: Long, allowMissing: Boolean = false,
+                         consume: (HttpURLConnection) -> T): T? {
+        var uri = start
+        repeat(5) { hop ->
+            check(uri.scheme == "https" && uri.userInfo == null && uri.port == -1 && uri.host in setOf(
+                "api.github.com", "github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com",
+            )) { "GitHub returned an unsupported redirect." }
+            check(SystemClock.elapsedRealtime() < deadline) { "GitHub request timed out." }
+            val connection = connect(uri)
+            try {
+                connection.instanceFollowRedirects = false
+                connection.connectTimeout = 8_000
+                connection.readTimeout = 8_000
+                connection.setRequestProperty("User-Agent", "Ftorrent-Android")
+                connection.setRequestProperty("Accept-Encoding", "identity")
+                if (uri.host == "api.github.com") connection.setRequestProperty("Accept", "application/vnd.github+json")
+                when (val status = connection.responseCode) {
+                    301, 302, 303, 307, 308 -> {
+                        val next = connection.getHeaderField("Location")
+                        check(next != null && hop < 4) { "GitHub redirected too many times." }
+                        uri = uri.resolve(next)
+                    }
+                    404 -> if (allowMissing) return null else throw IOException("The release asset is unavailable.")
+                    200 -> {
+                        check(connection.contentLengthLong <= max) { "GitHub response exceeded its size limit." }
+                        return consume(connection)
+                    }
+                    else -> throw IOException("GitHub returned HTTP $status.")
+                }
+            } finally { connection.disconnect() }
+        }
+        error("GitHub request did not complete.")
+    }
+
+    @Suppress("DEPRECATION")
+    private fun signatureFlags() = if (Build.VERSION.SDK_INT >= 28) PackageManager.GET_SIGNING_CERTIFICATES
+        else PackageManager.GET_SIGNATURES
+
+    @Suppress("DEPRECATION")
+    private fun signers(info: PackageInfo) = (if (Build.VERSION.SDK_INT >= 28) info.signingInfo?.apkContentsSigners
+        else info.signatures).orEmpty().map { MessageDigest.getInstance("SHA-256").digest(it.toByteArray()).hex() }.toSet()
+
+    @Suppress("DEPRECATION")
+    private fun versionCode(info: PackageInfo) = if (Build.VERSION.SDK_INT >= 28) info.longVersionCode else info.versionCode.toLong()
+
+    private fun ByteArray.hex() = joinToString("") { "%02x".format(it) }
+}
+
+@android.annotation.TargetApi(34)
+private fun scheduleUpdate(context: Context, bytes: Long): Boolean = runCatching {
+    val request = JobInfo.Builder(UpdateJob.ID, ComponentName(context, UpdateJob::class.java))
+        .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY).setEstimatedNetworkBytes(bytes, 0)
+        .setUserInitiated(true).build()
+    context.getSystemService(JobScheduler::class.java).schedule(request) == JobScheduler.RESULT_SUCCESS
+}.getOrDefault(false)
+
+class UpdateJob : JobService() {
+    private val updates get() = (application as FtorrentApplication).updates
+
+    @android.annotation.TargetApi(34)
+    override fun onStartJob(params: JobParameters): Boolean {
+        val manager = getSystemService(NotificationManager::class.java)
+        manager.createNotificationChannel(NotificationChannel(CHANNEL, "Ftorrent updates", NotificationManager.IMPORTANCE_LOW))
+        fun notification(value: Int) = TransferNotifications.builder(this, CHANNEL).setContentTitle("Downloading Ftorrent update")
+            .setProgress(100, value, value == 0).setContentText("$value%").setContentIntent(TransferNotifications.openApp(this)).build()
+        setNotification(params, ID, notification(0), JOB_END_NOTIFICATION_POLICY_REMOVE)
+        val active = updates.startPending({ manager.notify(ID, notification(it)) }, {
+            android.os.Handler(mainLooper).post { jobFinished(params, false) }
+        })
+        if (!active) manager.cancel(ID)
+        return active
+    }
+
+    override fun onStopJob(params: JobParameters): Boolean {
+        updates.stop()
+        return false
+    }
+
+    companion object {
+        const val ID = 410
+        private const val CHANNEL = "app_updates"
+    }
+}

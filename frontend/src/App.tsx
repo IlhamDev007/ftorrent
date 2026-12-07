@@ -2,10 +2,12 @@ import { useEffect, useRef, useState } from 'react'
 import type { FormEvent, KeyboardEvent, PointerEvent } from 'react'
 import { MotionConfig, motion, useMotionValue, useReducedMotion, useSpring } from 'motion/react'
 import {
-  Activity, ArrowDownToLine, CheckCircle2, Clipboard, CloudUpload, FileUp, Globe2, Link2, LoaderCircle, X,
+  Activity, ArrowDownToLine, CheckCircle2, Clipboard, CloudUpload, FileUp, FolderOpen, Globe2, Link2, LoaderCircle, X,
 } from 'lucide-react'
 import { api } from './api'
 import type { Transfer } from './api'
+import { android } from './androidBridge'
+import { AndroidUpdates } from './AndroidUpdates'
 import { DownloadCard } from './DownloadCard'
 import { SelectionDialog } from './TorrentDialogs'
 import { ErrorMessage, errorText } from './ui'
@@ -16,6 +18,7 @@ const sourceTabs = [
   { id: 'url', label: 'Torrent URL', icon: Globe2 },
 ] as const
 type Source = typeof sourceTabs[number]['id']
+type DeviceDestination = { label: string; custom: boolean }
 
 function Brand() {
   const reduced = useReducedMotion()
@@ -48,6 +51,7 @@ export default function App() {
   const [magnet, setMagnet] = useState('')
   const [torrentUrl, setTorrentUrl] = useState('')
   const [file, setFile] = useState<File | null>(null)
+  const [destination, setDestination] = useState<DeviceDestination>()
   const [dragging, setDragging] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState('')
@@ -63,6 +67,19 @@ export default function App() {
   const hasSource = source === 'file' ? file !== null : Boolean(linkValue.trim())
 
   useEffect(() => {
+    const bridge = android
+    if (bridge) {
+      const update = () => {
+        const snapshot = bridge.snapshot<{ ready: boolean; error?: string; transfers: Transfer[]; destination: DeviceDestination }>()
+        setTransfers(snapshot.transfers)
+        setDestination(snapshot.destination)
+        setConnection(snapshot.ready ? 'online' : snapshot.error ? 'offline' : 'connecting')
+        if (snapshot.error) setError(snapshot.error)
+      }
+      update()
+      const timer = window.setInterval(update, 650)
+      return () => window.clearInterval(timer)
+    }
     let disposed = false
     let socket: WebSocket | undefined
     let retry: number
@@ -144,7 +161,7 @@ export default function App() {
 
   async function paste() {
     try {
-      const value = (await navigator.clipboard.readText()).trim()
+      const value = (android ? await android.request<string>('clipboard') : await navigator.clipboard.readText()).trim()
       if (value) {
         setLinkValue(value)
         setError('')
@@ -152,6 +169,17 @@ export default function App() {
     } catch {
       linkInput.current?.focus()
       setError('Clipboard access is unavailable. Paste the link into the field.')
+    }
+  }
+
+  async function chooseDeviceFolder(reset = false) {
+    if (!android) return
+    try {
+      setError('')
+      const selected = await android.request<DeviceDestination | null>(reset ? 'resetFolder' : 'chooseFolder')
+      if (selected) setDestination(selected)
+    } catch (failure) {
+      setError(errorText(failure))
     }
   }
 
@@ -202,20 +230,21 @@ export default function App() {
     <header className="topbar">
       <nav className="site-width flex items-center justify-between" aria-label="Main navigation">
         <a href="#" className="wordmark" aria-label="Ftorrent home"><img src="/ftorrent.svg" alt="" />Ftorrent</a>
-        <div className={`connection ${connection}`} role="status"><span />
-          {connection === 'online' ? 'Engine connected' : connection === 'connecting' ? 'Connecting' : 'Server unavailable'}
-        </div>
+        {android ? <AndroidUpdates selectingFiles={Boolean(selection)} /> :
+          <div className={`connection ${connection}`} role="status"><span />
+            {connection === 'online' ? 'Engine connected' : connection === 'connecting' ? 'Connecting' : 'Server unavailable'}
+          </div>}
       </nav>
     </header>
 
     <motion.main className="site-width page" initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }}
       transition={{ duration: 0.25 }}>
-      <div className="page-title">
+      {!android && <div className="page-title">
         <h1>Download manager</h1>
         <p>Add a magnet link, torrent file, or direct torrent URL.</p>
-      </div>
+      </div>}
       <section className="new-download" aria-labelledby="new-download-title">
-        <Brand />
+        {!android && <Brand />}
         <form className="download-form" onSubmit={submit}>
           <div className="form-title">
             <div><ArrowDownToLine size={22} /></div><h2 id="new-download-title">New download</h2>
@@ -249,7 +278,7 @@ export default function App() {
                 onChange={(event) => { acceptFile(event.target.files?.[0]); event.target.value = '' }} />
               <button type="button" className="upload-button" disabled={submitting} onClick={() => fileInput.current?.click()}>
                 <CloudUpload size={24} />
-                <span>{file ? file.name : <>Drop a .torrent file here or <b>browse files</b></>}</span>
+                <span>{file ? file.name : android ? 'Choose a .torrent file' : <>Drop a .torrent file here or <b>browse files</b></>}</span>
               </button>
               {file && <button type="button" className="icon-button clear-file" aria-label="Clear torrent file"
                 disabled={submitting} onClick={() => { setFile(null); setError('') }}><X size={17} /></button>}
@@ -271,6 +300,14 @@ export default function App() {
             </>}
           </div>
 
+          {android && destination && <div className="device-destination">
+            <FolderOpen size={18} />
+            <span>Save to <strong>{destination.label}</strong></span>
+            <button type="button" className="button secondary compact" disabled={submitting}
+              onClick={() => void chooseDeviceFolder()}>Choose folder</button>
+            {destination.custom && <button type="button" className="button quiet compact" disabled={submitting}
+              onClick={() => void chooseDeviceFolder(true)}>Use Downloads</button>}
+          </div>}
           {error && <ErrorMessage message={error} />}
           <button type="submit" className="button primary start-button" aria-busy={submitting}
             disabled={submitting || connection !== 'online' || !hasSource}>
@@ -291,7 +328,7 @@ export default function App() {
         </div>
       </section>
       <section className="queue-section completed-section" aria-labelledby="completed-title">
-        <div className="section-heading"><CheckCircle2 size={20} /><h2 id="completed-title">Completed this session</h2>
+        <div className="section-heading"><CheckCircle2 size={20} /><h2 id="completed-title">{android ? 'Completed downloads' : 'Completed this session'}</h2>
           <span className="queue-count">{completed.length}</span></div>
         <div className="queue">
           {completed.length ? completed.map(renderCard) : <div className="empty-state completed-empty">

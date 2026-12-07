@@ -3,6 +3,7 @@ import {
   ArrowDown, ArrowDownToLine, ArrowUp, Check, ChevronDown, Clock3, Folders, ListChecks, LoaderCircle, Pause, Play, Users, X,
 } from 'lucide-react'
 import type { Action, Phase, Transfer } from './api'
+import { android } from './androidBridge'
 import { ErrorMessage, FileIcon, formatBytes, formatEta } from './ui'
 
 const statusLabels: Record<Phase, string> = {
@@ -13,6 +14,7 @@ const statusLabels: Record<Phase, string> = {
   waiting: 'Waiting for peers',
   downloading: 'Downloading',
   paused: 'Paused',
+  saving: 'Saving files',
   completed: 'Completed',
   cancelled: 'Cancelled',
   error: 'Failed',
@@ -79,11 +81,13 @@ export function DownloadCard({ job, busy, onAction, onSelect, onDismiss, onDownl
         <Pause size={15} />Pause</button>}
       {job.status === 'paused' && <button className="button primary compact" disabled={busy} onClick={() => onAction('resume')}>
         <Play size={15} />Resume</button>}
-      {!done && !closed && <button className="button quiet compact" disabled={busy} onClick={() => onAction('cancel')}>
+      {android && job.status === 'error' && <button className="button primary compact" disabled={busy}
+        onClick={() => onAction('retry')}><Play size={15} />Retry</button>}
+      {!done && !closed && job.status !== 'saving' && <button className="button quiet compact" disabled={busy} onClick={() => onAction('cancel')}>
         <X size={16} />Cancel</button>}
       {done && job.files.length === 1 && <button className="button primary compact" disabled={busy}
         onClick={() => onDownload(job.files[0].index)}>
-        <ArrowDownToLine size={16} />Download file</button>}
+        <ArrowDownToLine size={16} />{android ? 'Open file' : 'Download file'}</button>}
       {(done || closed) && <button className="button quiet compact" disabled={busy} onClick={onDismiss}>
         <X size={16} />Dismiss</button>}
     </div>
@@ -91,8 +95,8 @@ export function DownloadCard({ job, busy, onAction, onSelect, onDismiss, onDownl
       {job.files.map((file) => <li key={file.index}>
         <span>{file.path}</span>
         <button type="button" className="button secondary compact" disabled={busy}
-          aria-label={`Download ${file.path}`} onClick={() => onDownload(file.index)}>
-          <ArrowDownToLine size={16} />Download
+          aria-label={`${android ? 'Open' : 'Download'} ${file.path}`} onClick={() => onDownload(file.index)}>
+          <ArrowDownToLine size={16} />{android ? 'Open' : 'Download'}
         </button>
       </li>)}
     </ul>}

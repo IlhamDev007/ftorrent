@@ -1,7 +1,7 @@
 import { expect, test } from '@playwright/test'
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdir, mkdtemp, readFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import type { Transfer } from '../src/api'
@@ -23,17 +23,10 @@ test('real uploads and magnets download selected files with live controls', asyn
   const fixturePath = await mkdtemp(join(testRoot, 'test-'))
   const python = process.env.FTORRENT_TEST_PYTHON
     || resolve(process.platform === 'win32' ? '../venv/Scripts/python.exe' : '../venv/bin/python')
-  const seed = spawn(python, ['tests/seed_fixture.py', fixturePath], { stdio: 'pipe', windowsHide: true })
+  const seed = spawn(python, [resolve('../tests/fixtures/seed_torrents.py'), fixturePath], { stdio: 'pipe', windowsHide: true })
+  const seedClosed = new Promise<void>((resolve) => seed.once('close', () => resolve()))
   const seedErrors: string[] = []
   seed.stderr.on('data', (chunk) => seedErrors.push(String(chunk)))
-  const fixtures = await new Promise<{ upload: Fixture; magnet: Fixture }>((ready, fail) => {
-    const lines = createInterface({ input: seed.stdout })
-    seed.once('error', fail)
-    seed.once('exit', (code) => fail(new Error(`Seeder exited ${code}: ${seedErrors.join('')}`)))
-    lines.once('line', (line) => {
-      try { ready(JSON.parse(line)) } catch (error) { fail(error) }
-    })
-  })
 
   const snapshots: Transfer[][] = []
   const browserErrors: string[] = []
@@ -47,6 +40,14 @@ test('real uploads and magnets download selected files with live controls', asyn
   const magnetField = page.getByRole('textbox', { name: 'Magnet link', exact: true })
 
   try {
+    const fixtures = await new Promise<{ upload: Fixture; magnet: Fixture }>((ready, fail) => {
+      const lines = createInterface({ input: seed.stdout })
+      seed.once('error', fail)
+      seed.once('exit', (code) => fail(new Error(`Seeder exited ${code}: ${seedErrors.join('')}`)))
+      lines.once('line', (line) => {
+        try { ready(JSON.parse(line)) } catch (error) { fail(error) }
+      })
+    })
     await page.goto('/')
     await expect(page.getByRole('status')).toHaveText('Engine connected')
     await expect.poll(async () => (await request.post('/api/transfers')).status()).toBe(403)
@@ -163,5 +164,7 @@ test('real uploads and magnets download selected files with live controls', asyn
     await expect(completedMagnet).toHaveCount(0)
   } finally {
     seed.stdin.end()
+    await seedClosed
+    await rm(fixturePath, { recursive: true, force: true, maxRetries: 3 })
   }
 })

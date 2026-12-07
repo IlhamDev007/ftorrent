@@ -43,8 +43,9 @@ export function ErrorMessage({ message }: { message: string }) {
   return <div className="error-message" role="alert"><CircleAlert size={16} />{message}</div>
 }
 
-export function Modal({ title, onClose, children }: {
-  title: string; onClose: () => void; children: ReactNode
+export function Modal({ title, onClose, children, className = '', artwork, showClose = true }: {
+  title: string; onClose: () => void; children: ReactNode; className?: string
+  artwork?: ReactNode; showClose?: boolean
 }) {
   const ref = useRef<HTMLDialogElement>(null)
   useEffect(() => {
@@ -53,13 +54,14 @@ export function Modal({ title, onClose, children }: {
     return () => dialog?.close()
   }, [])
   return (
-    <dialog ref={ref} className="modal" aria-label={title}
+    <dialog ref={ref} className={`modal ${className}`} aria-label={title}
       onCancel={(event) => { event.preventDefault(); onClose() }}
       onClick={(event) => { if (event.target === event.currentTarget) onClose() }}>
       <div className="modal-content">
         <div className="modal-header">
+          {artwork}
           <h2>{title}</h2>
-          <button type="button" className="icon-button" aria-label="Close dialog" onClick={onClose}><X size={20} /></button>
+          {showClose && <button type="button" className="icon-button" aria-label="Close dialog" onClick={onClose}><X size={20} /></button>}
         </div>
         {children}
       </div>

@@ -1,4 +1,4 @@
-"""Generate original files and seed them over BitTorrent for the browser test."""
+"""Generate and seed original test files for Ftorrent integration tests."""
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json

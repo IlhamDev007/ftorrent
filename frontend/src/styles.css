@@ -198,6 +198,9 @@ svg { flex-shrink: 0; }
 .upload-button b { color: #90ceff; font-weight: 650; }
 .clear-file { margin-right: 6px; }
 .start-button { width: 100%; margin-top: 16px; min-height: 47px; }
+.device-destination { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; color: var(--muted); font-size: 13px; }
+.device-destination > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.device-destination strong { display: block; color: #e2e8f0; }
 .error-message { display: flex; gap: 9px; align-items: flex-start; color: #ffc3c7; border: 1px solid #72434f; border-radius: 9px; background: #331d2a; padding: 10px 12px; margin-top: 12px; font-size: 13px; overflow-wrap: anywhere; }
 .error-message svg { margin-top: 1px; }
 

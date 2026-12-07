@@ -1,0 +1,98 @@
+plugins {
+    id 'com.android.application' version '9.1.1'
+}
+
+android {
+    namespace 'com.ftorrent.android'
+    compileSdk 36
+
+    defaultConfig {
+        applicationId 'com.ftorrent.android'
+        minSdk 26
+        targetSdk 36
+        versionCode 3
+        versionName '1.1.1'
+        testInstrumentationRunner 'com.ftorrent.android.TorrentSmoke'
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    def signingFile = rootProject.file('keystore.properties')
+    def signingPath = providers.environmentVariable('FTORRENT_ANDROID_KEYSTORE').orNull
+    if (signingPath || signingFile.isFile()) {
+        def credentials = new Properties()
+        if (signingPath) {
+            credentials.setProperty('storeFile', signingPath)
+            ['storePassword': 'STORE_PASSWORD', 'keyAlias': 'KEY_ALIAS', 'keyPassword': 'KEY_PASSWORD'].each { key, suffix ->
+                credentials.setProperty(key, providers.environmentVariable("FTORRENT_ANDROID_${suffix}").get())
+            }
+        } else {
+            signingFile.withInputStream { credentials.load(it) }
+        }
+        signingConfigs {
+            release {
+                storeFile rootProject.file(credentials.getProperty('storeFile'))
+                storePassword credentials.getProperty('storePassword')
+                keyAlias credentials.getProperty('keyAlias')
+                keyPassword credentials.getProperty('keyPassword')
+            }
+        }
+        buildTypes.release.signingConfig signingConfigs.release
+    }
+}
+
+abstract class BuildWebAssets extends DefaultTask {
+    @Internal abstract DirectoryProperty getFrontend()
+    @InputFiles @PathSensitive(PathSensitivity.RELATIVE) abstract ConfigurableFileCollection getWebInputs()
+    @OutputDirectory abstract DirectoryProperty getAssets()
+    @Inject abstract ExecOperations getExecOperations()
+
+    @TaskAction
+    void buildAssets() {
+        def source = frontend.get().asFile
+        def npm = System.getProperty('os.name').toLowerCase(Locale.ROOT).contains('windows')
+        if (!new File(source, 'node_modules/vite/bin/vite.js').isFile()) {
+            throw new GradleException('Install the shared UI dependencies with npm ci in frontend/ first.')
+        }
+        def destination = new File(assets.get().asFile, 'web')
+        execOperations.exec {
+            workingDir source
+            if (npm) {
+                commandLine 'cmd.exe', '/d', '/c', 'npm.cmd', 'run', 'build', '--', '--outDir',
+                    destination.absolutePath, '--emptyOutDir'
+            } else {
+                commandLine 'npm', 'run', 'build', '--', '--outDir',
+                    destination.absolutePath, '--emptyOutDir'
+            }
+            environment 'VITE_API_BASE', ''
+        }
+    }
+}
+
+def sharedFrontend = layout.projectDirectory.dir('../../frontend')
+androidComponents.onVariants(androidComponents.selector().all()) { variant ->
+    if (variant.buildType == 'debug' && providers.gradleProperty('ftorrentTestUpgrade').isPresent()) {
+        def parts = android.defaultConfig.versionName.tokenize('.')
+        def nextVersion = "${parts[0]}.${parts[1]}.${parts[2].toInteger() + 1}"
+        variant.outputs.each {
+            it.versionCode.set(android.defaultConfig.versionCode + 1)
+            it.versionName.set(nextVersion)
+        }
+    }
+    def task = tasks.register("build${variant.name.capitalize()}WebAssets", BuildWebAssets) {
+        frontend.set(sharedFrontend)
+        webInputs.from(sharedFrontend.asFileTree.matching {
+            include 'src/**', 'public/**', 'tests/**', 'index.html', 'package*.json',
+                'tsconfig.json', 'vite.config.ts', 'playwright.config.ts'
+        })
+        assets.set(layout.buildDirectory.dir("generated/assets/${variant.name}"))
+    }
+    variant.sources.assets.addGeneratedSourceDirectory(task, { it.assets })
+}
+
+dependencies {
+    implementation 'com.frostwire:jlibtorrent-android:2.1.3.1@aar'
+}

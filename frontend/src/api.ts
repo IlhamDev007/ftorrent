@@ -1,3 +1,5 @@
+import { android, torrentFileBase64 } from './androidBridge'
+
 export interface TorrentFile {
   index: number
   path: string
@@ -5,7 +7,7 @@ export interface TorrentFile {
 }
 
 export type Phase = 'metadata' | 'selecting' | 'preparing' | 'checking' | 'waiting'
-  | 'downloading' | 'paused' | 'completed' | 'cancelled' | 'error'
+  | 'downloading' | 'paused' | 'saving' | 'completed' | 'cancelled' | 'error'
 
 export interface Transfer {
   id: string
@@ -22,7 +24,7 @@ export interface Transfer {
   files: TorrentFile[]
 }
 
-export type Action = 'pause' | 'resume' | 'cancel'
+export type Action = 'pause' | 'resume' | 'cancel' | 'retry'
 
 const base = (import.meta.env.VITE_API_BASE || '').replace(/\/$/, '')
 const sessionKey = 'ftorrent-session'
@@ -66,7 +68,7 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   return send<T>(path, init, await getSession())
 }
 
-export const api = {
+const webApi = {
   add: (source: 'magnet' | 'url' | 'file', value: string | File) => request<Transfer>('/transfers', {
     method: 'POST',
     headers: { 'Content-Type': source === 'file' ? 'application/octet-stream' : 'application/json' },
@@ -101,3 +103,18 @@ export const api = {
   },
   forgetSession,
 }
+function makeAndroidApi(bridge: NonNullable<typeof android>) {
+  return {
+    ...webApi,
+    add: async (source: 'magnet' | 'url' | 'file', input: string | File) =>
+      bridge.request<Transfer>('add', { source, value: typeof input === 'string' ? input : await torrentFileBase64(input) }),
+    select: (id: string, indices: number[]) => bridge.request<Transfer>('select', { id, indices }),
+    action: (id: string, action: Action) => bridge.request<Transfer>('action', { id, action }),
+    dismiss: (id: string) => bridge.request<void>('dismiss', { id }),
+    inspect: (id: string, index: number) =>
+      bridge.request<{ preview: string | null; coverage: number | null }>('inspect', { id, index }),
+    download: (id: string, index: number) => bridge.request<void>('open', { id, index }),
+  }
+}
+
+export const api = android ? makeAndroidApi(android) : webApi

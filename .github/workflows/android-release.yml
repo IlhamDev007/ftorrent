@@ -1,0 +1,115 @@
+name: Android release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Android release tag, for example android-v1.1.0'
+        type: string
+        required: true
+      authorize_publish:
+        description: 'Authorize publishing the signed APK for this version'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-release
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - run: npm ci --prefix frontend
+      - run: npm run lint --prefix frontend
+      - run: python -m pip install -r requirements.txt
+      - run: python -m unittest discover -s tests
+      - run: sdkmanager 'platforms;android-36' 'build-tools;36.0.0' 'system-images;android-35;google_apis;x86_64'
+      - run: bash android/gradlew -p android :app:assembleDebug :app:lintDebug :app:assembleDebugAndroidTest
+      - name: Verify real torrents and update validation in the emulator
+        run: bash android/ci/smoke.sh
+
+  publish:
+    needs: verify
+    if: inputs.authorize_publish && github.ref == 'refs/heads/main'
+    environment: android-release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '22'
+      - run: npm ci --prefix frontend
+      - run: sdkmanager 'platforms;android-36' 'build-tools;36.0.0'
+      - name: Build and verify the signed APK
+        env:
+          TAG: ${{ inputs.tag }}
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          FTORRENT_ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          FTORRENT_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          FTORRENT_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          CERT_SHA256: ${{ vars.ANDROID_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^android-v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$CERT_SHA256" =~ ^[a-fA-F0-9]{64}$ ]]
+          pinned="$(tr -d '\r\n' < android/production-cert.sha256)"
+          [[ "${CERT_SHA256,,}" == "${pinned,,}" ]]
+          umask 077
+          export FTORRENT_ANDROID_KEYSTORE="$(mktemp "$RUNNER_TEMP/ftorrent-signing.XXXXXX")"
+          trap 'rm -f "$FTORRENT_ANDROID_KEYSTORE"' EXIT
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$FTORRENT_ANDROID_KEYSTORE"
+          unset KEYSTORE_BASE64
+          bash android/gradlew -p android --no-daemon :app:assembleRelease
+          apk=android/app/build/outputs/apk/release/app-release.apk
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          certificate="$("$tools/apksigner" verify --print-certs "$apk" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')"
+          [[ "${certificate,,}" == "${CERT_SHA256,,}" ]]
+          "$tools/zipalign" -c -P 16 4 "$apk"
+          python3 android/ci/release_assets.py "$apk" "$tools/aapt" "$TAG" "$RUNNER_TEMP/ftorrent-release"
+      - name: Publish verified assets and release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/ftorrent-release"
+          previous="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select(.draft == false and .prerelease == false and (.tag_name | startswith("android-v"))) | .tag_name' | sort -V | tail -n 1)"
+          if [[ -n "$previous" ]]; then
+            gh release download "$previous" --repo "$GITHUB_REPOSITORY" --pattern ftorrent-android-release.json --output previous.json
+            [[ "$(jq -r '.versionCode' ftorrent-android-release.json)" -gt "$(jq -r '.versionCode' previous.json)" ]]
+            [[ "$TAG" != "$previous" && "$(printf '%s\n%s\n' "$previous" "$TAG" | sort -V | tail -n 1)" == "$TAG" ]]
+          fi
+          gh release create "$TAG" Ftorrent-*.apk Ftorrent-*.apk.sha256 ftorrent-android-release.json \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft --title "Ftorrent ${TAG#android-v}" --generate-notes
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
