@@ -8,7 +8,7 @@ Ftorrent downloads torrents in the background on Android and saves selected file
 
 ## Get started
 
-1. Visit the [official Ftorrent download website](https://ftorrent.vercel.app/).
+1. Visit the [official Ftorrent download website]
 2. Download and install the Android APK.
 3. Open Ftorrent.
 4. Add a magnet link, a .torrent file, or a direct torrent URL.
