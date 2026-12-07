@@ -10,13 +10,12 @@ async function showRelease() {
   try {
     const response = await globalThis.fetch('/api/android-release', { signal: globalThis.AbortSignal.timeout(16_000) })
     if (!response.ok) throw new Error('Release unavailable')
-    const { version, size, url } = await response.json()
-    const expected = `https://github.com/IlhamDev007/ftorrent/releases/download/android-v${version}/Ftorrent-${version}.apk`
-    if (!versionPattern.test(version) || !Number.isSafeInteger(size) || size <= 0 || url !== expected) {
+    const { version, size } = await response.json()
+    if (typeof version !== 'string' || !versionPattern.test(version) || !Number.isSafeInteger(size) || size <= 0) {
       throw new Error('Invalid release')
     }
     const sizeLabel = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 }).format(size / 1024 ** 2)
-    download.href = url
+    download.href = '/api/download'
     download.removeAttribute('aria-disabled')
     details.textContent = `Version ${version} · ${sizeLabel} MiB`
   } catch {

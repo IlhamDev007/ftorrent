@@ -23,6 +23,8 @@ import java.util.concurrent.TimeUnit
 
 class TorrentSmoke : Instrumentation() {
     private lateinit var arguments: Bundle
+    private var peakPeers = 0
+    private var peakDownloadRate = 0
 
     override fun onCreate(arguments: Bundle) {
         super.onCreate(arguments)
@@ -41,6 +43,7 @@ class TorrentSmoke : Instrumentation() {
             } else {
                 verifyTransfer()
                 when (arguments.getString("mode")) {
+                    "connectivity" -> "Real transfer completed and SHA-256 matched. Peak connected peers: $peakPeers. Peak payload rate: $peakDownloadRate B/s."
                     "notification" -> "Pause, Resume and Cancel notification PendingIntents verified."
                     "background" -> "Transfer advanced while Android Settings was in the foreground and the screen was off. Published SHA-256 verified."
                     "checkpoint" -> "Saved a nonzero checkpoint for a paused real transfer."
@@ -412,6 +415,9 @@ class TorrentSmoke : Instrumentation() {
         }
         val actual = hash.digest().joinToString("") { "%02x".format(it) }
         check(actual.equals(digest, ignoreCase = true)) { "Expected $digest, downloaded $actual." }
+        if (mode == "connectivity") {
+            check(peakPeers > 0 && peakDownloadRate > 0) { "The transfer did not report connected peers and a real payload rate." }
+        }
         if (mode == "recover") checkpoint.delete()
     }
 
@@ -433,9 +439,14 @@ class TorrentSmoke : Instrumentation() {
 
     private fun wait(runner: TorrentRunner, id: String, vararg phases: String): JSONObject {
         var last: JSONObject? = null
-        repeat(200) {
+        val seconds = arguments.getString("waitSeconds")?.toIntOrNull()?.coerceIn(1, 1_200) ?: 100
+        repeat(seconds * 2) {
             val jobs = JSONObject(runner.snapshot).getJSONArray("transfers")
             last = (0 until jobs.length()).map(jobs::getJSONObject).firstOrNull { it.getString("id") == id }
+            last?.let { job ->
+                peakPeers = maxOf(peakPeers, job.getInt("peers"))
+                peakDownloadRate = maxOf(peakDownloadRate, job.getInt("downloadRate"))
+            }
             if (last?.getString("status") in phases) return requireNotNull(last)
             check(last?.getString("status") != "error") { last.toString() }
             Thread.sleep(500)

@@ -3,8 +3,6 @@ package com.ftorrent.android
 import android.app.NotificationManager
 import android.app.Service
 import android.content.Intent
-import android.net.ConnectivityManager
-import android.net.Network
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -15,14 +13,10 @@ class TransferService : Service() {
     private val handler = Handler(Looper.getMainLooper())
     private val runner get() = (application as FtorrentApplication).torrents
     private val manager get() = getSystemService(NotificationManager::class.java)
-    private val connectivity get() = getSystemService(ConnectivityManager::class.java)
     private lateinit var wakeLock: PowerManager.WakeLock
     private var lastBusy = 0L
     private var foreground = false
     private var lastCount = -1
-    private val network = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) { runner.networkAvailable() }
-    }
     private val tick = object : Runnable {
         override fun run() {
             val now = SystemClock.elapsedRealtime()
@@ -44,7 +38,6 @@ class TransferService : Service() {
         TransferNotifications.channels(this)
         wakeLock = getSystemService(PowerManager::class.java)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "$packageName:transfers").apply { setReferenceCounted(false) }
-        runCatching { connectivity.registerDefaultNetworkCallback(network) }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -72,7 +65,6 @@ class TransferService : Service() {
 
     override fun onDestroy() {
         handler.removeCallbacks(tick)
-        runCatching { connectivity.unregisterNetworkCallback(network) }
         if (wakeLock.isHeld) wakeLock.release()
         if (foreground) runner.foregroundStopped()
         super.onDestroy()
