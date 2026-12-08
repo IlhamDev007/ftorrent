@@ -20,6 +20,8 @@ import java.io.File
 import java.security.MessageDigest
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 class TorrentSmoke : Instrumentation() {
     private lateinit var arguments: Bundle
@@ -240,18 +242,34 @@ class TorrentSmoke : Instrumentation() {
             ))).toString().toByteArray()
         val application = targetContext.applicationContext as FtorrentApplication
         val prefs = application.getSharedPreferences("app_updates", android.content.Context.MODE_PRIVATE)
-        prefs.edit().remove("next_check").remove("deferred_version").commit()
-        val updates = AppUpdates(application) { uri ->
+        prefs.edit().remove("next_release_check").remove("deferred_version").remove("deferred_until").commit()
+        val offset = AtomicLong(0)
+        val now = { System.currentTimeMillis() + offset.get() }
+        val attempts = AtomicInteger(0)
+        val field = FtorrentApplication::class.java.getDeclaredField("updates").apply { isAccessible = true }
+        fun installUpdater(): AppUpdates = AppUpdates(application, now) { uri ->
             when {
-                variant == "offline" -> throw java.io.IOException("Unavailable test connection")
-                uri.host == "api.github.com" -> response(uri, release.size.toLong()) { release.inputStream() }
+                uri.host == "api.github.com" -> {
+                    val attempt = attempts.incrementAndGet()
+                    when {
+                        variant == "offline" || (variant == "recovery" && attempt == 1) ->
+                            throw java.io.IOException("Unavailable test connection")
+                        variant == "rate" && attempt == 1 -> response(
+                            uri, 0, status = 429, headers = mapOf("Retry-After" to "90"),
+                        ) { byteArrayOf().inputStream() }
+                        else -> response(uri, release.size.toLong()) { release.inputStream() }
+                    }
+                }
                 uri.path.endsWith(".json") -> response(uri, metadata.size.toLong()) { metadata.inputStream() }
                 else -> response(uri, candidate.length()) { candidate.inputStream() }
             }
+        }.also { field.set(application, it) }
+        fun approach(deadline: Long) {
+            offset.addAndGet(deadline - now() - 10_000)
         }
-        val field = FtorrentApplication::class.java.getDeclaredField("updates").apply { isAccessible = true }
-        field.set(application, updates)
-        val (_, webView) = openApp()
+        val updates = installUpdater()
+        val startedAt = now()
+        val (activity, webView) = openApp()
         fun state() = JSONObject(updates.snapshot)
         fun waitFor(vararg phases: String): JSONObject {
             repeat(200) {
@@ -267,22 +285,58 @@ class TorrentSmoke : Instrumentation() {
             check(state().isNull("release") && state().isNull("message"))
             return "Ignored $variant GitHub release metadata."
         }
-        waitFor("available")
-        awaitUi(webView, """
+        fun awaitPopup(view: android.webkit.WebView) = awaitUi(view, """
             (() => {
                 const popup = document.querySelector('.android-update[open]');
                 return Boolean(popup && popup.innerText.trim().replace(/\s+/g, ' ') ===
-                    'Update Available $version Later Update Now' && popup.querySelectorAll('button').length === 2);
+                    'Update Available $version Later Update Now' && popup.querySelectorAll('button').length === 2 &&
+                    document.querySelectorAll('.android-update[open]').length === 1);
             })()
         """.trimIndent())
+        if (variant == "recovery" || variant == "rate") {
+            val interval = if (variant == "rate") 90_000L else 300_000L
+            val due = (1..80).firstNotNullOfOrNull {
+                val saved = prefs.getLong("next_release_check", 0)
+                if (attempts.get() == 1 && saved in (startedAt + interval)..(now() + interval)) saved
+                else {
+                    Thread.sleep(100)
+                    null
+                }
+            } ?: error("Expected retry delay $interval, attempts=" + attempts.get() +
+                ", deadline=" + prefs.getLong("next_release_check", 0) + ", started=" + startedAt)
+            awaitUi(webView, "Boolean(document.querySelector('.android-settings-trigger') && !document.querySelector('dialog[open]'))")
+            check(state().isNull("message"))
+            runOnMainSync { check(activity.moveTaskToBack(true)) }
+            waitForIdleSync()
+            approach(due)
+            shell("am start -W -n com.ftorrent.android/.MainActivity")
+            Thread.sleep(450)
+            check(attempts.get() == 1) { "Resume retried before its deadline." }
+            awaitPopup(webView)
+            check(attempts.get() == 2) { "Expected exactly one automatic recovery request." }
+            return "Silent startup failure, retry deadline, resume and automatic recovery verified ($variant)."
+        }
+        waitFor("available")
+        awaitPopup(webView)
         screenshot("05-update-available")
         if (variant == "later") {
             javascript(webView, "document.querySelector('dialog[open] .secondary').click()")
             awaitUi(webView, "!document.querySelector('dialog[open]')")
             check(prefs.getLong("deferred_version", 0) == code)
-            return "Later hides the update prompt and stores the deferred version."
+            val deadline = prefs.getLong("deferred_until", 0)
+            check(deadline - now() in 86_380_000L..86_400_000L) { "Later did not persist a 24-hour snooze." }
+            runOnMainSync { activity.finish() }
+            waitForIdleSync()
+            approach(deadline)
+            installUpdater()
+            val (_, restarted) = openApp()
+            awaitUi(restarted, "Boolean(document.querySelector('.android-settings-trigger') && !document.querySelector('.android-update[open]'))")
+            check(now() < deadline && prefs.getLong("deferred_until", 0) == deadline) { "The popup returned before the snooze expired." }
+            awaitPopup(restarted)
+            check(attempts.get() >= 3 && prefs.getLong("deferred_until", 0) == 0L) { "The expiry did not check and reveal the release." }
+            return "Later snoozed for 24 hours, survived updater and Activity recreation, and automatically rechecked at expiry."
         }
-        if (variant == "installer") javascript(webView, "document.querySelector('dialog[open] .primary').click()")
+        if (variant in setOf("installer", "confirm")) javascript(webView, "document.querySelector('dialog[open] .primary').click()")
         else runOnMainSync { updates.download() }
         val status = waitFor("ready", "error")
         if (variant in setOf("checksum", "signer")) {
@@ -295,11 +349,17 @@ class TorrentSmoke : Instrumentation() {
         requireNotNull(targetContext.contentResolver.openInputStream(
             Uri.parse("content://com.ftorrent.android.updates/update.apk"),
         )).use { check(it.read() == 0x50) }
-        if (variant == "installer") {
+        if (variant in setOf("installer", "confirm")) {
             repeat(60) {
                 val installer = uiAutomation.rootInActiveWindow?.packageName?.toString().orEmpty()
                 if (installer.endsWith("packageinstaller")) {
-                    shell("input keyevent KEYCODE_BACK")
+                    if (variant == "installer") {
+                        shell("input keyevent KEYCODE_BACK")
+                    } else {
+                        sendStatus(1, Bundle().apply { putString("stream", "Android's installer is ready for confirmation.") })
+                        // Give the host time to accept the OS confirmation before instrumentation exits.
+                        Thread.sleep(30_000)
+                    }
                     return "Update Now downloaded and verified the APK, then opened Android's confirmation screen."
                 }
                 Thread.sleep(150)
@@ -309,11 +369,14 @@ class TorrentSmoke : Instrumentation() {
         return "Update popup, download, SHA-256, matching APK signer and installer content URI verified."
     }
 
-    private fun response(uri: URI, size: Long, body: () -> InputStream) = object : HttpURLConnection(uri.toURL()) {
+    private fun response(
+        uri: URI, size: Long, status: Int = 200, headers: Map<String, String> = emptyMap(), body: () -> InputStream,
+    ) = object : HttpURLConnection(uri.toURL()) {
         override fun disconnect() = Unit
         override fun usingProxy() = false
         override fun connect() = Unit
-        override fun getResponseCode() = 200
+        override fun getResponseCode() = status
+        override fun getHeaderField(name: String) = headers[name]
         override fun getContentLengthLong() = size
         override fun getInputStream() = body()
     }

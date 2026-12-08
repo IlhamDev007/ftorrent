@@ -42,8 +42,7 @@ class MainActivity : Activity() {
     private val updateTimer = Handler(android.os.Looper.getMainLooper())
     private val checkForUpdates = object : Runnable {
         override fun run() {
-            updates.check()
-            updateTimer.postDelayed(this, UPDATE_CHECK_INTERVAL)
+            updateTimer.postDelayed(this, updates.check())
         }
     }
 
