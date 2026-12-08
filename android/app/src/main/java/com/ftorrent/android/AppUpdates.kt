@@ -24,8 +24,12 @@ import java.util.concurrent.Executors
 private const val REPOSITORY = "IlhamDev007/ftorrent"
 private const val METADATA = "ftorrent-android-release.json"
 private const val MAX_APK = 300L * 1024 * 1024
-internal const val UPDATE_CHECK_INTERVAL = 6 * 60 * 60_000L
-private const val UPDATE_RETRY_INTERVAL = 30 * 60_000L
+private const val UPDATE_CHECK_INTERVAL = 60 * 60_000L
+private const val UPDATE_RETRY_INTERVAL = 5 * 60_000L
+private const val RATE_LIMIT_RETRY_INTERVAL = 30 * 60_000L
+private const val UPDATE_REMINDER_INTERVAL = 24 * 60 * 60_000L
+
+private class ReleaseRateLimited(val retryAfter: Long) : IOException("GitHub rate limited the update check.")
 private val HASH = Regex("[a-fA-F0-9]{64}")
 
 internal data class Release(
@@ -36,6 +40,7 @@ internal data class Release(
 
 internal class AppUpdates(
     private val context: Context,
+    private val nowMillis: () -> Long = System::currentTimeMillis,
     private val connect: (URI) -> HttpURLConnection = { it.toURL().openConnection() as HttpURLConnection },
 ) {
     private val prefs = context.getSharedPreferences("app_updates", Context.MODE_PRIVATE)
@@ -49,6 +54,7 @@ internal class AppUpdates(
     private var downloaded = 0L
     private var checking = false
     private var deferredCode = prefs.getLong("deferred_version", 0)
+    private var deferredUntil = prefs.getLong("deferred_until", 0)
     private var pending: Release? = null
     private var generation = 0
     private var running = false
@@ -61,31 +67,60 @@ internal class AppUpdates(
         publish()
     }
 
+    private fun reminderDelay(now: Long, code: Long? = latest?.code): Long =
+        (deferredUntil - now).takeIf { code == deferredCode && it in 1..UPDATE_REMINDER_INTERVAL } ?: 0
+
+    // A snoozed version stays hidden until a fresh successful check confirms it.
+    private fun isDeferred(code: Long?): Boolean = code == deferredCode && deferredUntil > 0
+
     @Synchronized private fun publish() {
         snapshot = JSONObject().put("version", installed.versionName).put("phase", phase)
             .put("message", message ?: JSONObject.NULL).put("received", downloaded)
-            .put("deferred", latest?.code == deferredCode).put("release", latest?.json() ?: JSONObject.NULL).toString()
+            .put("deferred", isDeferred(latest?.code)).put("release", latest?.json() ?: JSONObject.NULL).toString()
     }
 
     @Synchronized fun later() {
         deferredCode = latest?.code ?: return
-        prefs.edit().putLong("deferred_version", deferredCode).apply()
+        deferredUntil = nowMillis() + UPDATE_REMINDER_INTERVAL
+        prefs.edit().putLong("deferred_version", deferredCode).putLong("deferred_until", deferredUntil).apply()
         publish()
     }
 
-    @Synchronized fun check() {
-        val now = System.currentTimeMillis()
-        if (checking || phase == "downloading" || (phase == "ready" && latest?.code != deferredCode)) return
-        if (prefs.getLong("next_check", 0) - now in 1..UPDATE_CHECK_INTERVAL) return
+    @Synchronized fun check(): Long {
+        val now = nowMillis()
+        val reminder = reminderDelay(now, deferredCode)
+        val wakeAfter = if (reminder > 0) minOf(reminder, UPDATE_CHECK_INTERVAL) else UPDATE_CHECK_INTERVAL
+        if (checking || phase == "downloading") return minOf(wakeAfter, UPDATE_RETRY_INTERVAL)
+        if (phase == "ready" && !isDeferred(latest?.code)) return wakeAfter
+        val untilNextCheck = prefs.getLong("next_release_check", 0) - now
+        if (untilNextCheck in 1..UPDATE_REMINDER_INTERVAL) return minOf(wakeAfter, untilNextCheck)
+
         checking = true
-        prefs.edit().putLong("next_check", now + UPDATE_RETRY_INTERVAL).apply()
+        prefs.edit().putLong("next_release_check", now + UPDATE_RETRY_INTERVAL).apply()
         worker.execute {
             val result = runCatching(::fetchRelease)
             synchronized(this) {
                 checking = false
+                val completedAt = nowMillis()
+                val changes = prefs.edit()
+                val interval = result.fold(
+                    onSuccess = { release ->
+                        val remaining = reminderDelay(completedAt, deferredCode)
+                        if (remaining == 0L && deferredUntil > 0) {
+                            deferredCode = 0L
+                            deferredUntil = 0L
+                            changes.remove("deferred_version").remove("deferred_until")
+                        }
+                        when {
+                            remaining > 0 -> minOf(remaining, UPDATE_CHECK_INTERVAL)
+                            release == null -> UPDATE_CHECK_INTERVAL
+                            else -> UPDATE_RETRY_INTERVAL
+                        }
+                    },
+                    onFailure = { (it as? ReleaseRateLimited)?.retryAfter ?: UPDATE_RETRY_INTERVAL },
+                )
+                changes.putLong("next_release_check", completedAt + interval).apply()
                 result.onSuccess { release ->
-                    val interval = if (release != null && release.code != deferredCode) UPDATE_RETRY_INTERVAL else UPDATE_CHECK_INTERVAL
-                    prefs.edit().putLong("next_check", System.currentTimeMillis() + interval).apply()
                     if (latest != null && latest?.code == release?.code) return@onSuccess
                     latest = release
                     phase = if (release == null) "current" else "available"
@@ -95,6 +130,7 @@ internal class AppUpdates(
                 publish()
             }
         }
+        return minOf(wakeAfter, UPDATE_RETRY_INTERVAL)
     }
 
     @Synchronized fun download() {
@@ -266,6 +302,7 @@ internal class AppUpdates(
             val connection = connect(uri)
             try {
                 connection.instanceFollowRedirects = false
+                connection.useCaches = false
                 connection.connectTimeout = 8_000
                 connection.readTimeout = 8_000
                 connection.setRequestProperty("User-Agent", "Ftorrent-Android")
@@ -281,6 +318,23 @@ internal class AppUpdates(
                     200 -> {
                         check(connection.contentLengthLong <= max) { "GitHub response exceeded its size limit." }
                         return consume(connection)
+                    }
+                    403, 429 -> {
+                        if (uri.host == "api.github.com") {
+                            val now = nowMillis()
+                            val retryAfter = connection.getHeaderField("Retry-After")?.toLongOrNull()
+                                ?.coerceIn(0, UPDATE_REMINDER_INTERVAL / 1000)?.times(1000)
+                                ?: (connection.getHeaderFieldDate("Retry-After", 0) - now).takeIf { it > 0 }
+                            val rateLimitReset = if (connection.getHeaderField("X-RateLimit-Remaining") == "0") {
+                                connection.getHeaderField("X-RateLimit-Reset")?.toLongOrNull()
+                                    ?.let { (it - now / 1000).coerceIn(0, UPDATE_REMINDER_INTERVAL / 1000) * 1000 }
+                            } else null
+                            val delay = maxOf(retryAfter ?: 0, rateLimitReset ?: 0)
+                            throw ReleaseRateLimited(
+                                if (delay > 0) delay.coerceIn(60_000, UPDATE_REMINDER_INTERVAL) else RATE_LIMIT_RETRY_INTERVAL,
+                            )
+                        }
+                        throw IOException("GitHub returned HTTP $status.")
                     }
                     else -> throw IOException("GitHub returned HTTP $status.")
                 }
