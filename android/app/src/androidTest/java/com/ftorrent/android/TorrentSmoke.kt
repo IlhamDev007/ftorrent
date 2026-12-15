@@ -242,7 +242,8 @@ class TorrentSmoke : Instrumentation() {
             ))).toString().toByteArray()
         val application = targetContext.applicationContext as FtorrentApplication
         val prefs = application.getSharedPreferences("app_updates", android.content.Context.MODE_PRIVATE)
-        prefs.edit().remove("next_release_check").remove("deferred_version").remove("deferred_until").commit()
+        prefs.edit().remove("next_release_check").remove("deferred_version").remove("deferred_until")
+            .remove("available_release").commit()
         val offset = AtomicLong(0)
         val now = { System.currentTimeMillis() + offset.get() }
         val attempts = AtomicInteger(0)
@@ -267,10 +268,10 @@ class TorrentSmoke : Instrumentation() {
         fun approach(deadline: Long) {
             offset.addAndGet(deadline - now() - 10_000)
         }
-        val updates = installUpdater()
+        installUpdater()
         val startedAt = now()
         val (activity, webView) = openApp()
-        fun state() = JSONObject(updates.snapshot)
+        fun state() = JSONObject(application.updates.snapshot)
         fun waitFor(vararg phases: String): JSONObject {
             repeat(200) {
                 val current = state()
@@ -283,7 +284,8 @@ class TorrentSmoke : Instrumentation() {
             if (variant != "offline") waitFor("current")
             awaitUi(webView, "Boolean(document.querySelector('.android-settings-trigger') && !document.querySelector('dialog[open]'))")
             check(state().isNull("release") && state().isNull("message"))
-            return "Ignored $variant GitHub release metadata."
+            check(javascript(webView, "!document.querySelector('.android-update-dot')") == "true")
+            return "Ignored $variant GitHub release metadata and left the Settings indicator hidden."
         }
         fun awaitPopup(view: android.webkit.WebView) = awaitUi(view, """
             (() => {
@@ -319,7 +321,10 @@ class TorrentSmoke : Instrumentation() {
         waitFor("available")
         awaitPopup(webView)
         screenshot("05-update-available")
-        if (variant == "later") {
+        awaitUi(webView, "Boolean(document.querySelector('.android-update-dot'))")
+        val fromSettings = variant in setOf("settings", "confirm")
+        var updateView = webView
+        if (variant == "later" || fromSettings) {
             javascript(webView, "document.querySelector('dialog[open] .secondary').click()")
             awaitUi(webView, "!document.querySelector('dialog[open]')")
             check(prefs.getLong("deferred_version", 0) == code)
@@ -327,17 +332,31 @@ class TorrentSmoke : Instrumentation() {
             check(deadline - now() in 86_380_000L..86_400_000L) { "Later did not persist a 24-hour snooze." }
             runOnMainSync { activity.finish() }
             waitForIdleSync()
-            approach(deadline)
-            installUpdater()
+            if (!fromSettings) approach(deadline)
+            val restartedUpdater = installUpdater()
             val (_, restarted) = openApp()
-            awaitUi(restarted, "Boolean(document.querySelector('.android-settings-trigger') && !document.querySelector('.android-update[open]'))")
+            updateView = restarted
+            awaitUi(restarted, "Boolean(document.querySelector('.android-update-dot') && !document.querySelector('.android-update[open]'))")
             check(now() < deadline && prefs.getLong("deferred_until", 0) == deadline) { "The popup returned before the snooze expired." }
-            awaitPopup(restarted)
-            check(attempts.get() >= 3 && prefs.getLong("deferred_until", 0) == 0L) { "The expiry did not check and reveal the release." }
-            return "Later snoozed for 24 hours, survived updater and Activity recreation, and automatically rechecked at expiry."
+            if (!fromSettings) {
+                awaitPopup(restarted)
+                check(attempts.get() >= 3 && prefs.getLong("deferred_until", 0) == 0L) { "The expiry did not check and reveal the release." }
+                return "Later snoozed for 24 hours, survived updater and Activity recreation, and automatically rechecked at expiry."
+            }
+            check(JSONObject(restartedUpdater.snapshot).getBoolean("deferred"))
+            javascript(restarted, "document.querySelector('.android-settings-trigger').click()")
+            awaitUi(restarted, """
+                (() => {
+                    const section = document.querySelector('.android-settings[open] .settings-update');
+                    return Boolean(section && section.innerText.trim().replace(/\s+/g, ' ') ===
+                        'Update Available $version Update Now' && !document.querySelector('.android-update[open]'));
+                })()
+            """.trimIndent())
+            screenshot("06-snoozed-update-settings")
         }
-        if (variant in setOf("installer", "confirm")) javascript(webView, "document.querySelector('dialog[open] .primary').click()")
-        else runOnMainSync { updates.download() }
+        if (variant == "installer" || fromSettings) {
+            javascript(updateView, "document.querySelector('dialog[open] .primary').click()")
+        } else runOnMainSync { application.updates.download() }
         val status = waitFor("ready", "error")
         if (variant in setOf("checksum", "signer")) {
             check(status.getString("phase") == "error")
@@ -349,18 +368,19 @@ class TorrentSmoke : Instrumentation() {
         requireNotNull(targetContext.contentResolver.openInputStream(
             Uri.parse("content://com.ftorrent.android.updates/update.apk"),
         )).use { check(it.read() == 0x50) }
-        if (variant in setOf("installer", "confirm")) {
+        if (variant == "installer" || fromSettings) {
             repeat(60) {
                 val installer = uiAutomation.rootInActiveWindow?.packageName?.toString().orEmpty()
                 if (installer.endsWith("packageinstaller")) {
-                    if (variant == "installer") {
+                    if (variant != "confirm") {
                         shell("input keyevent KEYCODE_BACK")
                     } else {
                         sendStatus(1, Bundle().apply { putString("stream", "Android's installer is ready for confirmation.") })
                         // Give the host time to accept the OS confirmation before instrumentation exits.
                         Thread.sleep(30_000)
                     }
-                    return "Update Now downloaded and verified the APK, then opened Android's confirmation screen."
+                    return if (fromSettings) "Snoozed update persisted across recreation; Settings downloaded, verified, and opened the installer."
+                    else "Update Now downloaded and verified the APK, then opened Android's confirmation screen."
                 }
                 Thread.sleep(150)
             }

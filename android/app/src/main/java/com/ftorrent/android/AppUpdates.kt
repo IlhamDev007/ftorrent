@@ -30,12 +30,15 @@ private const val RATE_LIMIT_RETRY_INTERVAL = 30 * 60_000L
 private const val UPDATE_REMINDER_INTERVAL = 24 * 60 * 60_000L
 
 private class ReleaseRateLimited(val retryAfter: Long) : IOException("GitHub rate limited the update check.")
+private val VERSION = Regex("[0-9]+\\.[0-9]+\\.[0-9]+")
 private val HASH = Regex("[a-fA-F0-9]{64}")
 
 internal data class Release(
     val code: Long, val version: String, val size: Long, val hash: String, val url: URI,
 ) {
     fun json() = JSONObject().put("version", version).put("size", size)
+
+    fun cachedJson() = json().put("code", code).put("hash", hash).toString()
 }
 
 internal class AppUpdates(
@@ -48,8 +51,8 @@ internal class AppUpdates(
     private val installed = context.packageManager.getPackageInfo(context.packageName, signatureFlags())
     private val directory = File(context.cacheDir, "updates")
     private val apk = File(directory, "update.apk")
-    private var latest: Release? = null
-    private var phase = "idle"
+    private var latest = cachedRelease()
+    private var phase = if (latest == null) "idle" else "available"
     private var message: String? = null
     private var downloaded = 0L
     private var checking = false
@@ -64,8 +67,21 @@ internal class AppUpdates(
     init {
         directory.mkdirs()
         directory.listFiles()?.forEach(File::delete)
+        if (latest == null) prefs.edit().remove("available_release").apply()
         publish()
     }
+
+    private fun cachedRelease(): Release? = runCatching {
+        val record = JSONObject(prefs.getString("available_release", null) ?: return null)
+        val code = record.getLong("code")
+        val version = record.getString("version")
+        val size = record.getLong("size")
+        val hash = record.getString("hash")
+        if (code <= versionCode(installed) || !VERSION.matches(version) || size !in 1..MAX_APK || !HASH.matches(hash)) {
+            return null
+        }
+        Release(code, version, size, hash, releaseAssetUri("android-v$version", "Ftorrent-$version.apk"))
+    }.getOrNull()
 
     private fun reminderDelay(now: Long, code: Long? = latest?.code): Long =
         (deferredUntil - now).takeIf { code == deferredCode && it in 1..UPDATE_REMINDER_INTERVAL } ?: 0
@@ -119,14 +135,15 @@ internal class AppUpdates(
                     },
                     onFailure = { (it as? ReleaseRateLimited)?.retryAfter ?: UPDATE_RETRY_INTERVAL },
                 )
-                changes.putLong("next_release_check", completedAt + interval).apply()
                 result.onSuccess { release ->
-                    if (latest != null && latest?.code == release?.code) return@onSuccess
+                    changes.putString("available_release", release?.cachedJson())
+                    if (release != null && release == latest) return@onSuccess
                     latest = release
                     phase = if (release == null) "current" else "available"
                     message = null
                     downloaded = 0
                 }
+                changes.putLong("next_release_check", completedAt + interval).apply()
                 publish()
             }
         }
@@ -245,7 +262,7 @@ internal class AppUpdates(
         } ?: return null
         if (info.getBoolean("draft") || info.getBoolean("prerelease")) return null
         val tag = info.getString("tag_name")
-        if (!tag.matches(Regex("android-v[0-9]+\\.[0-9]+\\.[0-9]+"))) return null
+        if (!tag.startsWith("android-v") || !VERSION.matches(tag.removePrefix("android-v"))) return null
         val assets = info.getJSONArray("assets")
         val byName = (0 until assets.length()).map(assets::getJSONObject).associateBy { it.getString("name") }
         val metadata = byName[METADATA] ?: return null
@@ -273,8 +290,11 @@ internal class AppUpdates(
         return Release(code, version, size, hash, assetUrl(asset, tag, name))
     }
 
+    private fun releaseAssetUri(tag: String, name: String) =
+        URI("https://github.com/$REPOSITORY/releases/download/$tag/$name")
+
     private fun assetUrl(asset: JSONObject, tag: String, name: String): URI {
-        val expected = URI("https://github.com/$REPOSITORY/releases/download/$tag/$name")
+        val expected = releaseAssetUri(tag, name)
         check(URI(asset.getString("browser_download_url")) == expected) { "The GitHub asset URL is unexpected." }
         return expected
     }

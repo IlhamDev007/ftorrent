@@ -6,7 +6,11 @@
 .android-app .wordmark { font-size: 1.35rem; gap: 9px; letter-spacing: -.035em; }
 .android-app .wordmark img { width: 38px; height: 36px; animation: brand-enter .26s ease-out; }
 @keyframes brand-enter { from { opacity: .4; transform: translateY(3px) scale(.95); } }
-.android-app .android-settings-trigger { color: #bacde7; }
+.android-app .android-settings-trigger { position: relative; color: #bacde7; }
+.android-app .android-update-dot {
+  position: absolute; inset: 9px 9px auto auto; width: 9px; height: 9px;
+  border-radius: 50%; background: #00d4ff; box-shadow: 0 0 0 2px #0a1323; pointer-events: none;
+}
 .android-app .page { padding-block: 17px 24px; }
 .android-app .new-download { display: block; border-radius: 17px; background: linear-gradient(150deg, #101e34, #0a1425 66%); box-shadow: 0 8px 26px #0004, inset 0 1px #edf6ff08; }
 .android-app .download-form { padding: 14px; }
@@ -64,7 +68,13 @@
 .android-app .modal-footer .button { flex: 1 1 auto; }
 .android-app .android-settings, .android-app .android-update { width: min(352px, calc(100% - 36px)); }
 .android-app .version-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; padding-block: 17px; font-size: .92rem; }
-.android-app .version-row strong, .android-app .update-version { color: #aed4ff; font-variant-numeric: tabular-nums; }
+.android-app .version-row strong, .android-app .settings-update-heading strong, .android-app .update-version { color: #aed4ff; font-variant-numeric: tabular-nums; }
+.android-app .settings-update {
+  display: grid; gap: 12px; border-top: 1px solid #213653; padding-block: 15px;
+}
+.android-app .settings-update-heading { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 6px 12px; }
+.android-app .settings-update-heading h3 { margin: 0; font-size: .92rem; }
+.android-app .settings-update-heading strong { font-size: .92rem; }
 .android-app .android-update .modal-header { flex-direction: column; padding-top: 20px; padding-bottom: 4px; border: 0; }
 .android-app .update-logo { width: 62px; height: 52px; object-fit: contain; }
 .android-app .update-version { text-align: center; font-size: 1rem; font-weight: 600; }

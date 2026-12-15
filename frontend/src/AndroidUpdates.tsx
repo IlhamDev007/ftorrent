@@ -5,7 +5,7 @@ import { ErrorMessage, Modal } from './ui'
 
 interface UpdateState {
   version: string
-  phase: 'idle' | 'available' | 'downloading' | 'ready' | 'error'
+  phase: 'idle' | 'current' | 'available' | 'downloading' | 'ready' | 'error'
   message: string | null
   received: number
   deferred: boolean
@@ -30,12 +30,12 @@ export function AndroidUpdates({ selectingFiles }: { selectingFiles: boolean }) 
   }, [])
 
   useEffect(() => {
-    if (!ready || !autoInstall.current || selectingFiles || settings) return
+    if (!ready || !autoInstall.current || selectingFiles) return
     autoInstall.current = false
     void android?.request('updateInstall').catch((error: unknown) => {
       setActionError(error instanceof Error ? error.message : 'Could not open the installer.')
     })
-  }, [ready, selectingFiles, settings])
+  }, [ready, selectingFiles])
 
   async function command(name: 'updateLater' | 'updateDownload' | 'updateInstall') {
     if (!android) return
@@ -57,38 +57,53 @@ export function AndroidUpdates({ selectingFiles }: { selectingFiles: boolean }) 
   }
 
   const release = state?.release
-  const phase = state?.phase
-  const downloading = phase === 'downloading'
-  const progress = release ? Math.min(100, Math.floor(state.received / release.size * 100)) : 0
+  const downloading = state?.phase === 'downloading'
+  const progress = state && release ? Math.min(100, Math.floor(state.received / release.size * 100)) : 0
+  const error = actionError || state?.message
+  const transfer = <>
+    {(downloading || ready) && <div className="transfer-progress">
+      <div className="progress-caption"><span>{ready ? 'Ready to install' : 'Downloading update'}</span><strong>{progress}%</strong></div>
+      <div className="progress-track" role="progressbar" aria-label="Update download" aria-valuenow={progress}
+        aria-valuemin={0} aria-valuemax={100}><div className="progress-fill" style={{ width: `${progress}%` }} /></div>
+    </div>}
+    {error && <ErrorMessage message={error} />}
+  </>
+  const updateButton = <button type="button" className="button primary" disabled={downloading || pending}
+    onClick={() => {
+      autoInstall.current = !ready
+      void command(ready ? 'updateInstall' : 'updateDownload')
+    }}>
+    {downloading && <LoaderCircle className="spin" size={16} />}
+    {ready ? 'Install update' : downloading ? 'Downloading' : 'Update Now'}
+  </button>
 
   return <>
-    <button type="button" className="icon-button android-settings-trigger" aria-label="Settings"
-      onClick={() => setSettings(true)}><Settings size={22} /></button>
+    <button type="button" className="icon-button android-settings-trigger"
+      aria-label={release ? 'Settings, update available' : 'Settings'} onClick={() => setSettings(true)}>
+      <Settings size={22} />
+      {release && <span className="android-update-dot" aria-hidden="true" />}
+    </button>
     {!selectingFiles && settings && <Modal title="Settings" className="android-settings" onClose={() => setSettings(false)}>
       <div className="modal-body version-row"><span>App Version</span><strong>{state?.version}</strong></div>
+      {release && <section className="modal-body settings-update" aria-labelledby="settings-update-title">
+        <div className="settings-update-heading">
+          <h3 id="settings-update-title">Update Available</h3>
+          <strong>{release.version}</strong>
+        </div>
+        {transfer}
+        {updateButton}
+      </section>}
     </Modal>}
     {!selectingFiles && !settings && release && !state.deferred && <Modal title="Update Available"
       className="android-update" showClose={false} onClose={later}
       artwork={<img src="/ftorrent.svg" alt="Ftorrent" className="update-logo" />}>
       <div className="modal-body">
         <p className="update-version">{release.version}</p>
-        {(downloading || ready) && <div className="transfer-progress">
-          <div className="progress-caption"><span>{ready ? 'Ready to install' : 'Downloading update'}</span><strong>{progress}%</strong></div>
-          <div className="progress-track" role="progressbar" aria-label="Update download" aria-valuenow={progress}
-            aria-valuemin={0} aria-valuemax={100}><div className="progress-fill" style={{ width: `${progress}%` }} /></div>
-        </div>}
-        {(actionError || state.message) && <ErrorMessage message={actionError || state.message || ''} />}
+        {transfer}
       </div>
       <div className="modal-footer">
         <button type="button" className="button secondary" disabled={pending} onClick={later}>Later</button>
-        <button type="button" className="button primary" disabled={downloading || pending}
-          onClick={() => {
-            autoInstall.current = !ready
-            void command(ready ? 'updateInstall' : 'updateDownload')
-          }}>
-          {downloading && <LoaderCircle className="spin" size={16} />}
-          {ready ? 'Install update' : downloading ? 'Downloading' : 'Update Now'}
-        </button>
+        {updateButton}
       </div>
     </Modal>}
   </>

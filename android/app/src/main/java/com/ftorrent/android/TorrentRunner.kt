@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.SystemClock
 import android.util.AtomicFile
 import android.util.Base64
@@ -61,7 +62,7 @@ private class Job(val directory: File, val magnet: String?) {
     var phase = "metadata"
     var error: String? = null
     var timeout = 0L
-    var nextDiscovery = 0L
+    var lastRecoveryAnnounce: Long? = null
     var checkpoint = 0L
     var received = 0L
     var wasRunning = false
@@ -94,7 +95,9 @@ internal class TorrentRunner(private val context: Context) {
     private var session: SessionManager? = null
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
     private var defaultNetwork = connectivity.activeNetwork
-    private var defaultLink: LinkProperties? = null
+    private var defaultLink = defaultNetwork?.let(connectivity::getLinkProperties)
+    // If we start offline, defer initial router lookups until a default network is available.
+    private var dhtEnabled = defaultNetwork != null
     private var networkRefresh: ScheduledFuture<*>? = null
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onLinkPropertiesChanged(network: Network, link: LinkProperties) {
@@ -107,8 +110,7 @@ internal class TorrentRunner(private val context: Context) {
                     defaultNetwork = null
                     defaultLink = null
                     networkRefresh?.cancel(false)
-                    session?.stopDht()
-                    Log.d(NETWORK_LOG, "Default network lost")
+                    Log.d(NETWORK_LOG, "Default network lost; retaining the torrent session and DHT state")
                 }
             }
         }
@@ -131,7 +133,7 @@ internal class TorrentRunner(private val context: Context) {
                 val settings = SettingsPack().listenInterfaces("0.0.0.0:0,[::]:0").connectionsLimit(160)
                     .setInteger(settings_pack.int_types.min_reconnect_time.swigValue(), 8)
                     .setInteger(settings_pack.int_types.resolver_cache_timeout.swigValue(), 60)
-                settings.setEnableDht(defaultNetwork != null)
+                settings.setEnableDht(dhtEnabled)
                 settings.setMaxMetadataSize(MAX_TORRENT_BYTES)
                 session = SessionManager().apply {
                     addListener(discoveryAlerts)
@@ -166,38 +168,54 @@ internal class TorrentRunner(private val context: Context) {
     fun storageChanged() = engine.execute { updateSnapshot() }
 
     private fun networkChanged(network: Network, link: LinkProperties) {
-        if (defaultNetwork == network && defaultLink == link) return
-        val wasOffline = defaultNetwork == null
+        val previousNetwork = defaultNetwork
+        val previousLink = defaultLink
         defaultNetwork = network
         defaultLink = link
-        if (wasOffline) jobs.values.filter { it.phase == "metadata" }.forEach {
+
+        // The first LinkProperties callback can simply describe the network used at startup.
+        if (network == previousNetwork && (previousLink == null || sameSocketRoutes(previousLink, link))) return
+
+        if (previousNetwork == null) jobs.values.filter { it.phase == "metadata" }.forEach {
             it.timeout = SystemClock.elapsedRealtime() + METADATA_TIMEOUT
         }
 
         networkRefresh?.cancel(false)
         networkRefresh = engine.schedule({
+            if (defaultNetwork != network) return@schedule
             val manager = session ?: return@schedule
             runCatching {
                 manager.reopenNetworkSockets()
-                // Bootstrap lookups made without a route can leave DHT with no routers.
-                // Start it again once the Android default network has link properties.
-                if (wasOffline || !manager.isDhtRunning) manager.startDht()
-                Log.d(NETWORK_LOG, "Refreshed torrent sockets after a default network change")
+                if (!dhtEnabled) {
+                    manager.startDht()
+                    dhtEnabled = true
+                }
+                val caps = connectivity.getNetworkCapabilities(network)
+                val transport = when {
+                    caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true -> "vpn"
+                    caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true -> "wifi"
+                    caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true -> "cellular"
+                    else -> "other"
+                }
+                Log.d(NETWORK_LOG, "Refreshed torrent sockets after a route change (transport=$transport)")
                 val now = SystemClock.elapsedRealtime()
-                jobs.values.filter { it.phase in discoveryPhases }.forEach { requestPeers(it, now) }
-            }.onFailure { Log.w(NETWORK_LOG, "Could not refresh torrent sockets") }
+                for (job in jobs.values) {
+                    // Let libtorrent schedule private and still-unidentified torrents itself.
+                    if (job.phase != "waiting" || job.info?.isPrivate != false ||
+                        job.lastRecoveryAnnounce?.let { now - it < MIN_RECOVERY_ANNOUNCE_INTERVAL } == true) continue
+                    val handle = job.handle ?: continue
+                    job.lastRecoveryAnnounce = now
+                    runCatching { handle.forceReannounce() }
+                        .onFailure { Log.w(NETWORK_LOG, "Could not request tracker announce after recovery") }
+                }
+            }.onFailure { Log.w(NETWORK_LOG, "Could not refresh torrent sockets after a route change") }
         }, 500, TimeUnit.MILLISECONDS)
     }
 
-    private fun requestPeers(job: Job, now: Long) {
-        job.nextDiscovery = now + DISCOVERY_INTERVAL
-        val handle = job.handle ?: return
-        runCatching {
-            handle.forceReannounce()
-            // Use libtorrent's per-torrent announce policy, which rejects private torrents.
-            if (job.info?.isPrivate != true) handle.forceDHTAnnounce()
-        }.onFailure { Log.w(NETWORK_LOG, "Could not refresh peer discovery") }
-    }
+    private fun sameSocketRoutes(before: LinkProperties, after: LinkProperties): Boolean =
+        before.interfaceName == after.interfaceName &&
+            before.linkAddresses.toSet() == after.linkAddresses.toSet() &&
+            before.routes.toSet() == after.routes.toSet()
 
     fun recoverInterrupted() = engine.execute {
         jobs.values.filter { it.wasRunning && it.phase == "paused" }.forEach {
@@ -359,7 +377,6 @@ internal class TorrentRunner(private val context: Context) {
         job.error = null
         val now = SystemClock.elapsedRealtime()
         job.timeout = now + METADATA_TIMEOUT
-        job.nextDiscovery = now + DISCOVERY_INTERVAL
         job.phase = if (info == null) "metadata" else "selecting"
         if (info == null) {
             job.name = source.name().ifBlank { "Magnet link" }
@@ -444,7 +461,6 @@ internal class TorrentRunner(private val context: Context) {
         handle.unsetFlags(TorrentFlags.UPLOAD_MODE)
         handle.resume()
         handle.forceReannounce()
-        job.nextDiscovery = SystemClock.elapsedRealtime() + DISCOVERY_INTERVAL
         job.phase = "preparing"
         job.wasRunning = true
         job.error = null
@@ -539,7 +555,6 @@ internal class TorrentRunner(private val context: Context) {
                 job.peers = status.numPeers()
                 if (defaultNetwork != null) {
                     check(now < job.timeout) { "Metadata timed out. Retry when peers are online or use a torrent file." }
-                    if (job.peers == 0 && now >= job.nextDiscovery) requestPeers(job, now)
                 }
             }
             return
@@ -547,7 +562,6 @@ internal class TorrentRunner(private val context: Context) {
         if (job.selected.isEmpty()) return
         val progress = handle.fileProgress(TorrentHandle.PIECE_GRANULARITY)
         val received = job.chosen.sumOf { progress.getOrElse(it.index) { 0L }.coerceIn(0L, it.size) }
-        val advancing = received > job.received
         job.received = received
         job.peers = status.numPeers()
         job.downloadRate = status.downloadPayloadRate()
@@ -560,11 +574,6 @@ internal class TorrentRunner(private val context: Context) {
         if (!checking && selectionApplied && job.received == job.total && (status.isFinished || status.isSeeding)) {
             publish(job)
             return
-        }
-        if (checking || !selectionApplied || advancing || job.downloadRate > 0) {
-            job.nextDiscovery = now + DISCOVERY_INTERVAL
-        } else if (defaultNetwork != null && now >= job.nextDiscovery) {
-            requestPeers(job, now)
         }
         job.phase = when {
             checking -> "checking"
@@ -734,7 +743,7 @@ internal class TorrentRunner(private val context: Context) {
 
     private companion object {
         const val NETWORK_LOG = "FtorrentDiscovery"
-        const val DISCOVERY_INTERVAL = 30_000L
+        const val MIN_RECOVERY_ANNOUNCE_INTERVAL = 60_000L
         const val METADATA_TIMEOUT = 120_000L
         val discoveryPhases = setOf("metadata", "preparing", "waiting", "downloading")
         val runningPhases = discoveryPhases + setOf("checking", "saving")
@@ -748,12 +757,16 @@ internal class TorrentRunner(private val context: Context) {
 
             override fun alert(alert: Alert<*>) {
                 when (alert) {
-                    is TrackerErrorAlert -> Log.w(NETWORK_LOG, "Tracker announce failed: ${alert.error().message()}")
+                    is TrackerErrorAlert -> {
+                        val scheme = alert.trackerUrl().substringBefore(':').lowercase()
+                            .takeIf { it in setOf("http", "https", "udp") } ?: "other"
+                        Log.w(NETWORK_LOG, "Tracker announce failed (transport=$scheme, code=${alert.error().value()}, attempts=${alert.timesInRow()})")
+                    }
                     is TrackerReplyAlert -> Log.d(NETWORK_LOG, "Tracker returned ${alert.numPeers()} peer candidates")
-                    is ListenFailedAlert -> Log.w(NETWORK_LOG, "Torrent socket listen failed: ${alert.error().message()}")
-                    is DhtErrorAlert -> Log.d(NETWORK_LOG, "DHT operation failed: ${alert.error().message()}")
-                    is ListenSucceededAlert -> Log.d(NETWORK_LOG, "Torrent socket listening")
-                    else -> Log.d(NETWORK_LOG, "DHT bootstrap completed")
+                    is ListenFailedAlert -> Log.w(NETWORK_LOG, "Socket listen failed (transport=${alert.socketType()}, operation=${alert.operation()}, code=${alert.error().value()})")
+                    is DhtErrorAlert -> Log.d(NETWORK_LOG, "DHT operation failed (operation=${alert.operation()}, code=${alert.error().value()})")
+                    is ListenSucceededAlert -> Log.d(NETWORK_LOG, "Torrent socket listening (transport=${alert.socketType()})")
+                    else -> if (alert.type() == AlertType.DHT_BOOTSTRAP) Log.d(NETWORK_LOG, "DHT bootstrap completed")
                 }
             }
         }
